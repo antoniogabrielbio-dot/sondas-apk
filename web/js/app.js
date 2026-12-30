@@ -6,7 +6,7 @@
  * - Cache Offline + Fila de Sincronização + Bússola Suave (rAF)
  */
 
-window.SONDAS_APP_VERSION = '5.2.0';
+window.SONDAS_APP_VERSION = '5.2.3';
 
 const SUPABASE_URL = 'https://fiprihngxupdlvluhxht.supabase.co';
 const SUPABASE_WS_URL = 'wss://fiprihngxupdlvluhxht.supabase.co/realtime/v1/websocket';
@@ -602,6 +602,9 @@ const SyncEngine = {
   atualizarBadgeUI(online) {
     const badge = document.getElementById('network-badge');
     if (!badge) return;
+
+    // Garante que nunca sobre texto ("Sincronizado (HH:MM)") vazando da bolinha de status
+    badge.textContent = '';
 
     const dataHora = this.ultimaSincronizacao ||
       (localStorage.getItem('sondas_last_sync_time') ? new Date(localStorage.getItem('sondas_last_sync_time')) : null);

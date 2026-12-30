@@ -7,7 +7,7 @@
  *    mapa limitado ao Brasil e renderização Canvas 60 FPS.
  */
 (function () {
-  const OTA_VER = '5.2.2';
+  const OTA_VER = '5.2.3';
   const BASE_RAW_URL = 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/';
 
   // Remove imediatamente o toast bruto do updater antigo (para não travar na tela)
@@ -620,6 +620,8 @@
   function atualizarBadgeRede(online) {
     const badge = document.getElementById('network-badge');
     if (!badge) return;
+    // Limpa texto antigo ("Sincronizado (HH:MM)") que o APK antigo escrevia dentro da bolinha
+    badge.textContent = '';
     if (online && navigator.onLine) {
       badge.className = rtConectado ? 'net-status-dot net-live' : 'net-status-dot net-online';
       badge.title = rtConectado ? 'Tempo Real Ativo' : 'Online';
@@ -814,6 +816,9 @@
       } catch (e) {}
     };
   }
+
+  // Limpa imediatamente o texto vazado do #network-badge
+  atualizarBadgeRede(navigator.onLine);
 
   // Inicia imediatamente e grava o novo visual permanentemente no CacheStorage!
   if (navigator.onLine) rtConectar();

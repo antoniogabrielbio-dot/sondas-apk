@@ -4,7 +4,7 @@
  * com os Content-Types corretos, fazendo o app já abrir instantaneamente na versão nova!
  */
 const AppUpdater = {
-  APP_VERSION: '5.2.0',
+  APP_VERSION: '5.2.3',
   MANIFEST_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/version.json',
   BASE_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/',
   TILE_CACHE_NAME: 'sondas-v2-tiles',

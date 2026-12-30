@@ -847,19 +847,18 @@ body, html {
   transition: width 0.2s ease;
 }
 
-/* Custom Marker Pins */
+/* Custom Marker Pins (alinhado ao visual limpo circular 60 FPS já no 0ms de abertura) */
 .custom-pin {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50% 50% 50% 0;
-  transform: rotate(-45deg);
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
   border: 2px solid #ffffff;
-  box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+  margin: 7px 0 0 7px;
 }
-.custom-pin span { transform: rotate(45deg); font-size: 12px; }
+.custom-pin span { display: none; }
 .pin-pendente { background: var(--status-pendente); }
 .pin-recioso { background: var(--status-recioso); }
 .pin-coletada { background: var(--status-coletada); }

@@ -7,7 +7,7 @@
  *    mapa limitado ao Brasil e renderização Canvas 60 FPS.
  */
 (function () {
-  const OTA_VER = '5.2.0';
+  const OTA_VER = '5.2.1';
   const BASE_RAW_URL = 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/';
 
   // Remove imediatamente o toast bruto do updater antigo (para não travar na tela)

@@ -53,7 +53,10 @@
       <!-- CARROSSEL HORIZONTAL DE FILTROS (1 TOQUE PARA NAVEGAR) -->
       <div id="filter-badges-row" class="filter-badges-container filter-chips-track">
         <div class="badge chip badge-busca active" data-status="busca">
-          🎯 Pendentes + Reciosas (<span id="badge-busca-count">0</span>)
+          🎯 Em Busca (<span id="badge-busca-count">0</span>)
+        </div>
+        <div class="badge chip badge-recente" data-status="Recente">
+          ⚡ Recentes / Ao Vivo (<span id="badge-recente-count">0</span>)
         </div>
         <div class="badge chip badge-pendente" data-status="Pendente">
           🔴 Pendentes (<span id="badge-pendente-count">0</span>)
@@ -97,6 +100,12 @@
       <button id="btn-recentralizar" class="tactical-fab" title="Recentralizar Mapa (Santarém / UFOPA)" aria-label="Recentralizar">
         <span class="fab-icon">🎯</span>
         <span class="fab-label">Foco</span>
+      </button>
+
+      <!-- 5. Sincronizar Sondas Agora -->
+      <button id="btn-sync-now" class="tactical-fab" title="Atualizar sondas agora" aria-label="Atualizar">
+        <span class="fab-icon">🔄</span>
+        <span class="fab-label">Atualizar</span>
       </button>
     </aside>
 
@@ -168,6 +177,7 @@
         <div class="status-change-group">
           <label>Mudar Status da Sonda:</label>
           <div class="status-buttons">
+            <button class="btn btn-primary btn-sm" onclick="alterarStatus('Recente')">🔵 Recente</button>
             <button class="btn btn-danger btn-sm" onclick="alterarStatus('Pendente')">🔴 Pendente</button>
             <button class="btn btn-warning btn-sm" onclick="alterarStatus('Recioso')">🟡 Recioso</button>
             <button class="btn btn-success btn-sm" onclick="alterarStatus('Coletada')">🟢 Coletada</button>

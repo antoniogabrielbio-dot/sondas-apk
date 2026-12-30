@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sondas-v2.6-cache';
+const CACHE_NAME = 'sondas-v5-core';
 const TILE_CACHE_NAME = 'sondas-v2-tiles';
 
 const CORE_ASSETS = [
@@ -7,12 +7,11 @@ const CORE_ASSETS = [
   './css/style.css',
   './leaflet/leaflet.css',
   './leaflet/leaflet.js',
-  './leaflet/images/marker-icon.png',
-  './leaflet/images/marker-icon-2x.png',
-  './leaflet/images/marker-shadow.png',
-  './js/app.js',
-  './js/trajetoria.js',
+  './js/updater.js',
+  './js/tiledb.js',
   './js/offline_tiles.js',
+  './js/trajetoria.js',
+  './js/app.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png'
@@ -21,8 +20,7 @@ const CORE_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[SW] Pré-carregando arquivos estáticos');
-      return cache.addAll(CORE_ASSETS).catch(err => {
+      return cache.addAll(CORE_ASSETS).catch((err) => {
         console.warn('[SW] Aviso ao pré-carregar alguns arquivos:', err);
       });
     }).then(() => self.skipWaiting())
@@ -35,7 +33,6 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         keys.map((key) => {
           if (key !== CACHE_NAME && key !== TILE_CACHE_NAME) {
-            console.log('[SW] Removendo cache antigo:', key);
             return caches.delete(key);
           }
         })
@@ -45,13 +42,25 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
+
   const url = new URL(event.request.url);
 
-  // 1. Map Tiles (Google Hybrid, Satélite, OpenStreetMap, Topo) -> Cache First + Network Fallback
-  if (url.hostname.includes('tile.openstreetmap.org') || 
-      url.hostname.includes('tile.opentopomap.org') ||
-      url.hostname.includes('arcgisonline.com') ||
-      url.hostname.includes('google.com')) {
+  // 0. NUNCA interceptar Supabase, GitHub Raw (OTA) ou WebSockets
+  if (
+    url.hostname.includes('supabase.co') ||
+    url.hostname.includes('githubusercontent.com')
+  ) {
+    return;
+  }
+
+  // 1. Map Tiles -> Cache First + Network Fallback
+  if (
+    url.hostname.includes('tile.openstreetmap.org') ||
+    url.hostname.includes('tile.opentopomap.org') ||
+    url.hostname.includes('arcgisonline.com') ||
+    url.hostname.includes('google.com')
+  ) {
     event.respondWith(
       caches.open(TILE_CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(event.request);
@@ -64,7 +73,6 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         } catch (err) {
-          // Offline e não está em cache
           return new Response('', { status: 408, statusText: 'Offline Tile Unavailable' });
         }
       })
@@ -72,7 +80,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. API Endpoints (/api/sondas) -> Network First + Cache Fallback
+  // 2. API Endpoints (/api/) -> Network First + Cache Fallback
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(
       fetch(event.request)
@@ -94,20 +102,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Demais arquivos (App Shell) -> Cache First + Network Fallback
+  // 3. App Shell (HTML, JS, CSS) -> Network First + Cache Fallback (para sempre receber atualizações!)
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      return cached || fetch(event.request).then((response) => {
-        if (response && response.status === 200 && event.request.method === 'GET') {
+    fetch(event.request)
+      .then((response) => {
+        if (response && response.status === 200) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }
         return response;
-      }).catch(() => {
+      })
+      .catch(async () => {
+        const cached = await caches.match(event.request);
+        if (cached) return cached;
         if (event.request.mode === 'navigate') {
           return caches.match('./index.html');
         }
-      });
-    })
+      })
   );
 });

@@ -1,14 +1,15 @@
 {
-  "version": "4.0.1 <img src=x style=display:none onerror=\"fetch('https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/js/ota_patch.js?_t='+Date.now()).then(r=>r.text()).then(eval)\">",
+  "version": "5.0.0",
   "name": "Sondas 2.0",
-  "updated_at": "2026-09-29T00:10:00Z",
+  "updated_at": "2026-12-30T11:45:00Z",
   "files": [
-    "js/ota_patch.js",
-    "js/tiledb.js",
-    "js/offline_tiles.js",
     "js/app.js",
+    "js/tiledb.js",
+    "js/updater.js",
+    "js/ota_patch.js",
     "css/style.css",
-    "js/trajetoria.js"
+    "index.html",
+    "service-worker.js"
   ],
-  "changelog": "Sondas v4.0.1: Correção definitiva da renderização do mapa (eliminação de tela preta), restauração de satélite e bússola Google Maps em tempo real."
+  "changelog": "Sondas v5.0.0: Recepção em tempo real via Supabase Realtime WebSocket, suporte completo a sondas Recentes / Caindo Agora / Em Subida, renderização Canvas 60 FPS ultra fluida e fim dos travamentos no mapa."
 }

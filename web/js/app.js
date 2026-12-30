@@ -1,88 +1,445 @@
 /**
- * Sondas 2.0 - Core Application Logic
- * Interface Web PWA com Leaflet, Cache Offline e Caçada em Tempo Real
+ * Sondas 2.0 (v5.0.0) - Core Application Logic
+ * - Recepção de sondas e atualizações em TEMPO REAL via Supabase Realtime (WebSocket)
+ * - Suporte completo a todos os status (Ao Vivo / Caindo Agora / Em Subida / Recente / Pendente / Recioso / Coletada / Inviável)
+ * - Renderização 60 FPS em Canvas GPU + Diff Incremental de marcadores (zero travamento no celular)
+ * - Cache Offline + Fila de Sincronização + Bússola Suave (rAF)
  */
 
-let map = null;
-let allSondas = [];
-let markerCluster = [];
-let activeMarkers = [];
-let selectedSonda = null;
-// Padrão: Pendentes e Reciosas visíveis ao mesmo tempo para caçada!
-let activeStatusFilters = new Set(['Pendente', 'Recioso']);
+window.SONDAS_APP_VERSION = '5.0.0';
 
-// GPS do Caçador
+const SUPABASE_URL = 'https://fiprihngxupdlvluhxht.supabase.co';
+const SUPABASE_WS_URL = 'wss://fiprihngxupdlvluhxht.supabase.co/realtime/v1/websocket';
+const SUPABASE_KEY = 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV';
+
+let map = null;
+let canvasRenderer = null;
+let allSondas = [];
+// Mapa de marcadores ativos por código para atualização incremental O(1) sem destruir tudo
+let markerMap = new Map();
+let markerSignatureMap = new Map();
+let selectedSonda = null;
+
+// Padrão "Em Busca": mostra Ao Vivo, Recentes, Pendentes e Reciosas!
+const BUSCA_STATUS_LIST = ['AoVivo', 'Recente', 'Pendente', 'Recioso'];
+let activeStatusFilters = new Set(BUSCA_STATUS_LIST);
+
+// GPS do Caçador & Bússola
 let hunterMarker = null;
 let hunterAccuracyCircle = null;
 let hunterWatchId = null;
 let hunterPosition = null;
 let huntTrackingLine = null;
+let compassHeading = null;
+let compassOrientationListener = null;
+let _lastCompassDeg = null;
+let _compassRafPending = false;
+let _lastHudCompassTs = 0;
 
 // Camadas de Mapa
-let osmLayer = null;
-let topoLayer = null;
-let satLayer = null;
+let camadasDisponiveis = {};
+let camadaAtual = localStorage.getItem('sondas_camada_preferida') || 'satelite';
+
+// Detecção de ambiente nativo (evita chamadas inúteis a /api/sondas no APK)
+const IS_NATIVE_APP =
+  !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) ||
+  window.location.protocol === 'capacitor:' ||
+  navigator.userAgent.includes('wv');
+
+let _localApiDisponivel = !IS_NATIVE_APP;
+
+// =========================================================
+// 0. NORMALIZAÇÃO E CLASSIFICAÇÃO INTELIGENTE DE STATUS
+// =========================================================
+function limparTextoStatus(raw) {
+  if (!raw || typeof raw !== 'string') return 'Pendente';
+  return raw.includes('<') ? raw.replace(/<[^>]*>?/gm, '').trim() : raw.trim();
+}
+
+function isStatusAoVivoTexto(status) {
+  const s = (status || '').toLowerCase();
+  return s.includes('caindo') || s.includes('subida') || s.includes('voo') || s.includes('ao vivo');
+}
+
+/**
+ * Retorna a categoria lógica usada nos filtros/cores:
+ * 'AoVivo' | 'Recente' | 'Pendente' | 'Recioso' | 'Coletada' | 'Inviável/Perdida'
+ * Se uma sonda antiga ficou presa no banco como Recente/Caindo/Subida, envelhece
+ * automaticamente na visualização para nunca mostrar uma sonda de dias atrás como "ao vivo".
+ */
+function obterCategoriaStatus(sonda) {
+  const raw = limparTextoStatus(sonda?.status);
+  if (raw === 'Coletada') return 'Coletada';
+  if (raw === 'Inviável/Perdida') return 'Inviável/Perdida';
+
+  const agoraMs = Date.now();
+
+  // Status em tempo real (Caindo Agora / Em Subida / Voo) só vale como Ao Vivo se atualizado nas últimas 6h
+  if (isStatusAoVivoTexto(raw)) {
+    const updMs = sonda?.atualizado_em ? Date.parse(sonda.atualizado_em) : NaN;
+    if (!Number.isNaN(updMs) && (agoraMs - updMs) <= 6 * 3600 * 1000) {
+      return 'AoVivo';
+    }
+    // Se passou de 6h sem telemetria nova, envelhece pela data normalmente
+  }
+
+  if (raw === 'Pendente') return 'Pendente';
+  if (raw === 'Recioso') return 'Recioso';
+
+  // Para 'Recente' ou status ao vivo antigo, calcula idade pela data
+  if (sonda?.data) {
+    const m = String(sonda.data).match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (m) {
+      const dataMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const hoje = new Date();
+      const hojeUtc = Date.UTC(hoje.getFullYear(), hoje.getMonth(), hoje.getDate());
+      const dias = Math.floor((hojeUtc - dataMs) / 86400000);
+      if (dias <= 1) return 'Recente';
+      if (dias < 30) return 'Pendente';
+      return 'Recioso';
+    }
+  }
+
+  return raw === 'Recente' ? 'Recente' : 'Pendente';
+}
+
+function obterRotuloStatus(sonda) {
+  const cat = obterCategoriaStatus(sonda);
+  if (cat === 'AoVivo') return limparTextoStatus(sonda.status);
+  return cat;
+}
+
+function obterCorCategoria(cat) {
+  switch (cat) {
+    case 'AoVivo': return '#ff2a5f';
+    case 'Recente': return '#38bdf8';
+    case 'Pendente': return '#ef4444';
+    case 'Recioso': return '#f59e0b';
+    case 'Coletada': return '#10b981';
+    case 'Inviável/Perdida': return '#64748b';
+    default: return '#ef4444';
+  }
+}
+
+function sanitizarSonda(s) {
+  if (!s || typeof s !== 'object') return null;
+  const lat = Number(s.latitude);
+  const lon = Number(s.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+  const limpo = {
+    ...s,
+    codigo: String(s.codigo || '').trim(),
+    latitude: lat,
+    longitude: lon,
+    status: limparTextoStatus(s.status)
+  };
+  delete limpo._patched;
+  return limpo;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
   initServiceWorker();
   initMap();
   initEventListeners();
   SyncEngine.iniciar();
+  RealtimeEngine.iniciar();
 });
 
 // =========================================================
-// 1. AUTO-SYNC ENGINE (SINCRONIZAÇÃO EM TEMPO REAL E OFFLINE)
+// 1. SUPABASE REALTIME ENGINE (WEBSOCKET EM TEMPO REAL)
+// =========================================================
+const RealtimeEngine = {
+  ws: null,
+  conectado: false,
+  heartbeatTimer: null,
+  reconnectTimer: null,
+  tentativas: 0,
+  refCounter: 1,
+
+  iniciar() {
+    if (navigator.onLine) {
+      this.conectar();
+    }
+
+    window.addEventListener('online', () => {
+      this.tentativas = 0;
+      this.conectar();
+    });
+
+    window.addEventListener('offline', () => {
+      this.desconectar();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && navigator.onLine) {
+        if (!this.conectado) this.conectar();
+        SyncEngine.sincronizar();
+      }
+    });
+  },
+
+  conectar() {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    clearTimeout(this.reconnectTimer);
+
+    try {
+      const url = `${SUPABASE_WS_URL}?apikey=${encodeURIComponent(SUPABASE_KEY)}&vsn=1.0.0`;
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.tentativas = 0;
+        this._enviar({
+          topic: 'realtime:public:sondas',
+          event: 'phx_join',
+          payload: {
+            config: {
+              broadcast: { self: false },
+              presence: { key: '' },
+              postgres_changes: [
+                { event: '*', schema: 'public', table: 'sondas' }
+              ]
+            }
+          },
+          ref: String(this.refCounter++)
+        });
+
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = setInterval(() => {
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this._enviar({
+              topic: 'phoenix',
+              event: 'heartbeat',
+              payload: {},
+              ref: String(this.refCounter++)
+            });
+          }
+        }, 25000);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.event === 'phx_reply' && msg.topic === 'realtime:public:sondas') {
+            if (msg.payload?.status === 'ok') {
+              this.conectado = true;
+              console.log('[REALTIME] Conectado ao Supabase em tempo real!');
+              SyncEngine.atualizarBadgeUI(true);
+            }
+            return;
+          }
+
+          if (msg.event === 'postgres_changes' && msg.payload?.data) {
+            this._processarMudanca(msg.payload.data);
+          }
+        } catch (e) {
+          console.warn('[REALTIME] Erro ao interpretar mensagem:', e);
+        }
+      };
+
+      ws.onerror = () => {
+        this.conectado = false;
+      };
+
+      ws.onclose = () => {
+        this.conectado = false;
+        clearInterval(this.heartbeatTimer);
+        this.ws = null;
+        SyncEngine.atualizarBadgeUI(navigator.onLine);
+        if (navigator.onLine && !document.hidden) {
+          this._agendarReconexao();
+        }
+      };
+    } catch (e) {
+      console.warn('[REALTIME] Falha ao iniciar WebSocket:', e);
+      this._agendarReconexao();
+    }
+  },
+
+  desconectar() {
+    clearInterval(this.heartbeatTimer);
+    clearTimeout(this.reconnectTimer);
+    this.conectado = false;
+    if (this.ws) {
+      try { this.ws.close(); } catch (e) {}
+      this.ws = null;
+    }
+  },
+
+  _agendarReconexao() {
+    clearTimeout(this.reconnectTimer);
+    const delay = Math.min(30000, 2000 * Math.pow(2, this.tentativas));
+    this.tentativas = Math.min(this.tentativas + 1, 5);
+    this.reconnectTimer = setTimeout(() => {
+      if (navigator.onLine && !document.hidden) {
+        this.conectar();
+      }
+    }, delay);
+  },
+
+  _enviar(obj) {
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(obj));
+      }
+    } catch (e) {}
+  },
+
+  _processarMudanca(data) {
+    const tipo = data.type; // 'INSERT' | 'UPDATE' | 'DELETE'
+
+    if (tipo === 'DELETE') {
+      const oldRec = data.old_record;
+      if (!oldRec) return;
+      const idx = allSondas.findIndex(s =>
+        (oldRec.id !== undefined && s.id === oldRec.id) ||
+        (oldRec.codigo && s.codigo === oldRec.codigo)
+      );
+      if (idx !== -1) {
+        allSondas.splice(idx, 1);
+        SyncEngine.salvarCacheLocal();
+        atualizarEstatisticas();
+        renderizarMarcadores();
+      }
+      return;
+    }
+
+    const nova = sanitizarSonda(data.record);
+    if (!nova || !nova.codigo) return;
+
+    const idx = allSondas.findIndex(s =>
+      (nova.id !== undefined && s.id === nova.id) ||
+      s.codigo === nova.codigo
+    );
+
+    const ehNova = idx === -1;
+    if (ehNova) {
+      allSondas.unshift(nova);
+    } else {
+      allSondas[idx] = { ...allSondas[idx], ...nova };
+    }
+
+    SyncEngine.ultimaSincronizacao = new Date();
+    SyncEngine.salvarCacheLocal();
+    SyncEngine.atualizarBadgeUI(true);
+
+    atualizarEstatisticas();
+    renderizarMarcadores();
+
+    // Se a gaveta estiver aberta nessa sonda, atualiza os dados ao vivo!
+    if (selectedSonda && selectedSonda.codigo === nova.codigo) {
+      selectedSonda = ehNova ? nova : allSondas[idx];
+      atualizarConteudoGaveta(selectedSonda);
+      atualizarHudCacada();
+    }
+
+    // Notifica discretamente se chegou sonda nova ou em voo/queda ao vivo
+    const cat = obterCategoriaStatus(nova);
+    if (ehNova || cat === 'AoVivo') {
+      exibirNotificacaoTempoReal(nova, ehNova);
+    }
+  }
+};
+
+let _rtToastTimer = null;
+function exibirNotificacaoTempoReal(sonda, ehNova) {
+  let toast = document.getElementById('realtime-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'realtime-toast';
+    toast.className = 'realtime-toast';
+    document.getElementById('app-container')?.appendChild(toast);
+  }
+
+  const titulo = ehNova ? `Nova sonda: ${sonda.codigo}` : `Atualização ao vivo: ${sonda.codigo}`;
+  const sub = `${obterRotuloStatus(sonda)}${sonda.altitude != null ? ` • Alt: ${Math.round(sonda.altitude)}m` : ''}`;
+
+  toast.innerHTML = `
+    <div class="rt-toast-info">
+      <span class="rt-pulse"></span>
+      <div>
+        <b>${titulo}</b>
+        <span>${sub}</span>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-sm" id="btn-rt-focar">Ver</button>
+  `;
+  toast.style.display = 'flex';
+
+  const btnFocar = document.getElementById('btn-rt-focar');
+  if (btnFocar) {
+    btnFocar.onclick = () => {
+      toast.style.display = 'none';
+      map.setView([sonda.latitude, sonda.longitude], Math.max(map.getZoom(), 14), { animate: true });
+      abrirGavetaSonda(sonda);
+    };
+  }
+
+  clearTimeout(_rtToastTimer);
+  _rtToastTimer = setTimeout(() => {
+    toast.style.display = 'none';
+  }, 6000);
+}
+
+// =========================================================
+// 2. AUTO-SYNC ENGINE (SINCRONIZAÇÃO INTELIGENTE + OFFLINE)
 // =========================================================
 const SyncEngine = {
   ultimaSincronizacao: null,
   timer: null,
+  sincronizando: false,
+  _saveTimer: null,
 
   iniciar() {
     this.carregarDadosLocais();
     this.sincronizar();
 
-    // Sincroniza a cada 20 segundos em segundo plano quando conectado
-    this.timer = setInterval(() => {
-      if (navigator.onLine) {
-        this.sincronizar();
-      }
-    }, 20000);
+    // Polling de fallback inteligente: 30s se Realtime WS está ativo, 12s se não estiver
+    const agendarProximo = () => {
+      clearTimeout(this.timer);
+      const intervalo = RealtimeEngine.conectado ? 30000 : 12000;
+      this.timer = setTimeout(async () => {
+        if (navigator.onLine && !document.hidden) {
+          await this.sincronizar();
+        }
+        agendarProximo();
+      }, intervalo);
+    };
+    agendarProximo();
 
-    // Eventos de conectividade do celular
     window.addEventListener('online', () => {
-      console.log('[SYNC] Conexão detectada! Enviando dados pendentes e atualizando...');
       this.drenarFilaOffline();
       this.sincronizar();
     });
 
     window.addEventListener('offline', () => {
-      console.log('[SYNC] Dispositivo offline. Usando dados salvos na memória.');
       this.atualizarBadgeUI(false);
     });
   },
 
+  salvarCacheLocal() {
+    clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      try {
+        localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
+        if (this.ultimaSincronizacao) {
+          localStorage.setItem('sondas_last_sync_time', this.ultimaSincronizacao.toISOString());
+        }
+      } catch (e) {}
+    }, 300);
+  },
+
   carregarDadosLocais() {
     const cache = localStorage.getItem('sondas_cache_local');
-    if (cache) {
-      try {
-        allSondas = JSON.parse(cache);
-        // Sanitiza qualquer resquício de tag HTML em status e limpa flags antigas
-        if (Array.isArray(allSondas)) {
-          let dirty = false;
-          allSondas.forEach(s => {
-            if (s.status && typeof s.status === 'string' && s.status.includes('<')) {
-              s.status = s.status.replace(/<[^>]*>?/gm, '').trim();
-              dirty = true;
-            }
-            if (s._patched) {
-              delete s._patched;
-              dirty = true;
-            }
-          });
-          if (dirty) {
-            localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
-          }
-        }
+    if (!cache) return;
+    try {
+      const parsed = JSON.parse(cache);
+      if (Array.isArray(parsed)) {
+        allSondas = parsed.map(sanitizarSonda).filter(Boolean);
 
         // Aplica alterações offline pendentes
         const fila = this.obterFilaOffline();
@@ -90,52 +447,95 @@ const SyncEngine = {
           const item = allSondas.find(s => s.codigo === cod);
           if (item) item.status = fila[cod].status;
         });
+
         atualizarEstatisticas();
         renderizarMarcadores();
-      } catch (e) {}
-    }
+      }
+    } catch (e) {}
   },
 
-  async sincronizar() {
+  async sincronizar(manual = false) {
+    if (this.sincronizando) return;
     if (!navigator.onLine) {
       this.atualizarBadgeUI(false);
       return;
     }
 
+    this.sincronizando = true;
+    const btnSync = document.getElementById('btn-sync-now');
+    if (btnSync) btnSync.classList.add('syncing');
+
     try {
-      // 1. Envia alterações feitas offline se houver
       await this.drenarFilaOffline();
 
-      // 2. Busca dados atualizados da nuvem (Supabase ou API local)
       let dadosNovos = null;
-      try {
-        const resLocal = await fetch('/api/sondas');
-        if (resLocal.ok) dadosNovos = await resLocal.json();
-      } catch (e) {}
 
+      // 1. Tenta API local apenas se rodando no servidor web local (nunca no APK)
+      if (_localApiDisponivel) {
+        try {
+          const resLocal = await fetch(`/api/sondas?_t=${Date.now()}`, { cache: 'no-store' });
+          if (resLocal.ok) {
+            const json = await resLocal.json();
+            dadosNovos = Array.isArray(json) ? json : (json.sondas || null);
+          } else {
+            _localApiDisponivel = false;
+          }
+        } catch (e) {
+          _localApiDisponivel = false;
+        }
+      }
+
+      // 2. Busca direto no Supabase sem cache
       if (!dadosNovos) {
-        const resSb = await fetch('https://fiprihngxupdlvluhxht.supabase.co/rest/v1/sondas?select=*', {
+        const url = `${SUPABASE_URL}/rest/v1/sondas?select=*&order=id.desc&limit=1000&_t=${Date.now()}`;
+        const resSb = await fetch(url, {
+          cache: 'no-store',
           headers: {
-            'apikey': 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
-            'Authorization': 'Bearer sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV'
+            'apikey': SUPABASE_KEY,
+            'Authorization': `Bearer ${SUPABASE_KEY}`,
+            'Cache-Control': 'no-cache'
           }
         });
-        if (resSb.ok) dadosNovos = await resSb.json();
+        if (resSb.ok) {
+          dadosNovos = await resSb.json();
+        }
       }
 
       if (dadosNovos && Array.isArray(dadosNovos)) {
-        allSondas = dadosNovos;
-        localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
+        const fila = this.obterFilaOffline();
+        allSondas = dadosNovos.map(sanitizarSonda).filter(Boolean);
+
+        // Reaplica alterações offline ainda não drenadas
+        Object.keys(fila).forEach(cod => {
+          const item = allSondas.find(s => s.codigo === cod);
+          if (item) item.status = fila[cod].status;
+        });
+
         this.ultimaSincronizacao = new Date();
-        localStorage.setItem('sondas_last_sync_time', this.ultimaSincronizacao.toISOString());
+        this.salvarCacheLocal();
 
         atualizarEstatisticas();
         renderizarMarcadores();
         this.atualizarBadgeUI(true);
+
+        if (selectedSonda) {
+          const atual = allSondas.find(s => s.codigo === selectedSonda.codigo);
+          if (atual) {
+            selectedSonda = atual;
+            atualizarConteudoGaveta(selectedSonda);
+          }
+        }
+
+        if (manual) {
+          exibirFeedbackSync(`Sincronizado: ${allSondas.length} sondas`);
+        }
       }
     } catch (err) {
       console.warn('[SYNC] Erro na sincronização:', err);
       this.atualizarBadgeUI(false);
+    } finally {
+      this.sincronizando = false;
+      if (btnSync) btnSync.classList.remove('syncing');
     }
   },
 
@@ -161,35 +561,33 @@ const SyncEngine = {
     for (const cod of codigos) {
       const st = fila[cod].status;
       try {
-        // Tenta enviar para API local
         let enviado = false;
-        try {
-          const res = await fetch('/api/status', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ codigo: cod, status: st })
-          });
-          if (res.ok) enviado = true;
-        } catch (e) {}
+        if (_localApiDisponivel) {
+          try {
+            const res = await fetch('/api/status', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ codigo: cod, status: st })
+            });
+            if (res.ok) enviado = true;
+          } catch (e) {}
+        }
 
-        // Se local falhar, tenta direto no Supabase
         if (!enviado && navigator.onLine) {
-          const resSb = await fetch(`https://fiprihngxupdlvluhxht.supabase.co/rest/v1/sondas?codigo=eq.${cod}`, {
+          const resSb = await fetch(`${SUPABASE_URL}/rest/v1/sondas?codigo=eq.${encodeURIComponent(cod)}`, {
             method: 'PATCH',
             headers: {
-              'apikey': 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
-              'Authorization': 'Bearer sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
+              'apikey': SUPABASE_KEY,
+              'Authorization': `Bearer ${SUPABASE_KEY}`,
               'Content-Type': 'application/json',
               'Prefer': 'return=minimal'
             },
-            body: JSON.stringify({ status: st })
+            body: JSON.stringify({ status: st, atualizado_em: new Date().toISOString() })
           });
           if (resSb.ok) enviado = true;
         }
 
-        if (enviado) {
-          delete fila[cod];
-        }
+        if (enviado) delete fila[cod];
       } catch (err) {}
     }
     localStorage.setItem('sondas_offline_queue', JSON.stringify(fila));
@@ -199,23 +597,46 @@ const SyncEngine = {
     const badge = document.getElementById('network-badge');
     if (!badge) return;
 
-    const dataHora = this.ultimaSincronizacao || 
+    const dataHora = this.ultimaSincronizacao ||
       (localStorage.getItem('sondas_last_sync_time') ? new Date(localStorage.getItem('sondas_last_sync_time')) : null);
-
     const horaStr = dataHora ? dataHora.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 
     if (online && navigator.onLine) {
-      badge.className = 'net-status net-online';
-      badge.innerHTML = `<span class="net-dot"></span> Sincronizado ${horaStr ? '(' + horaStr + ')' : ''}`;
+      if (RealtimeEngine.conectado) {
+        badge.className = 'net-status-dot net-live';
+        badge.title = `Tempo Real Ativo • Última sinc: ${horaStr || 'agora'} (toque para atualizar)`;
+      } else {
+        badge.className = 'net-status-dot net-online';
+        badge.title = `Online • Última sinc: ${horaStr || 'agora'} (toque para atualizar)`;
+      }
     } else {
-      badge.className = 'net-status net-offline';
-      badge.innerHTML = `<span class="net-dot"></span> Offline ${horaStr ? '(' + horaStr + ')' : ''}`;
+      badge.className = 'net-status-dot net-offline';
+      badge.title = `Offline • Última sinc: ${horaStr || '--'}`;
     }
   }
 };
 
+function exibirFeedbackSync(msg) {
+  let toast = document.getElementById('realtime-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'realtime-toast';
+    toast.className = 'realtime-toast';
+    document.getElementById('app-container')?.appendChild(toast);
+  }
+  toast.innerHTML = `
+    <div class="rt-toast-info">
+      <span class="rt-pulse"></span>
+      <div><b>${msg}</b></div>
+    </div>
+  `;
+  toast.style.display = 'flex';
+  clearTimeout(_rtToastTimer);
+  _rtToastTimer = setTimeout(() => { toast.style.display = 'none'; }, 2200);
+}
+
 function initServiceWorker() {
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && !IS_NATIVE_APP) {
     navigator.serviceWorker.register('./service-worker.js')
       .then(reg => console.log('Service Worker ativo:', reg.scope))
       .catch(err => console.warn('Falha Service Worker:', err));
@@ -223,16 +644,13 @@ function initServiceWorker() {
 }
 
 // =========================================================
-// 2. INICIALIZAÇÃO DO MAPA LEAFLET E CAMADAS BLINDADAS (INDEXEDDB)
+// 3. MAPA LEAFLET 60 FPS + CAMADAS OTIMIZADAS
 // =========================================================
-let camadasDisponiveis = {};
-let camadaAtual = localStorage.getItem('sondas_camada_preferida') || 'satelite';
-
-// Camada Offline Nativa com suporte a IndexedDB (TileDB) e interpolação Canvas de blocos pais
 const LocalOfflineTileLayer = L.TileLayer.extend({
   createTile(coords, done) {
     const tile = document.createElement('img');
     tile.setAttribute('role', 'presentation');
+    tile.decoding = 'async';
 
     const tipo = this.options.tipo || 'satelite';
     const key = `${tipo}_${coords.z}_${coords.x}_${coords.y}`;
@@ -245,7 +663,12 @@ const LocalOfflineTileLayer = L.TileLayer.extend({
       }
     };
 
-    // 1. Se estiver salvo no IndexedDB (modo offline), carrega imediatamente
+    // Quando online, carrega da rede direto e só usa IndexedDB como fallback offline (muito mais rápido!)
+    if (navigator.onLine) {
+      this._carregarTileOnline(coords, key, tipo, tile, finish);
+      return tile;
+    }
+
     if (window.TileDB) {
       TileDB.obterTile(key).then(cachedData => {
         if (cachedData) {
@@ -254,12 +677,10 @@ const LocalOfflineTileLayer = L.TileLayer.extend({
           tile.src = cachedData;
           return;
         }
-        this._carregarTileOnline(coords, key, tipo, tile, finish);
-      }).catch(() => {
-        this._carregarTileOnline(coords, key, tipo, tile, finish);
-      });
+        this._carregarFallbackPai(coords, tipo, tile, finish);
+      }).catch(() => finish(null));
     } else {
-      this._carregarTileOnline(coords, key, tipo, tile, finish);
+      finish(null);
     }
 
     return tile;
@@ -270,22 +691,21 @@ const LocalOfflineTileLayer = L.TileLayer.extend({
 
     tile.onload = () => {
       finish(null);
-      // Salva silenciosamente no IndexedDB para uso futuro no campo
       if (window.TileDB && tile.naturalWidth > 0) {
         TileDB.salvarTileDaImg(key, tile);
       }
     };
 
     tile.onerror = () => {
-      // Se estiver offline ou sem sinal na mata, busca bloco pai escalado no IndexedDB
+      // Se falhar rede na mata, tenta o cache IndexedDB exato e depois o bloco pai
       if (window.TileDB) {
-        TileDB.buscarBlocoPai(tipo, coords).then(canvasData => {
-          if (canvasData) {
+        TileDB.obterTile(key).then(cachedData => {
+          if (cachedData) {
             tile.onload = () => finish(null);
             tile.onerror = () => finish(null);
-            tile.src = canvasData;
+            tile.src = cachedData;
           } else {
-            finish(null);
+            this._carregarFallbackPai(coords, tipo, tile, finish);
           }
         }).catch(() => finish(null));
       } else {
@@ -294,42 +714,59 @@ const LocalOfflineTileLayer = L.TileLayer.extend({
     };
 
     tile.src = url;
+  },
+
+  _carregarFallbackPai(coords, tipo, tile, finish) {
+    if (!window.TileDB) {
+      finish(null);
+      return;
+    }
+    TileDB.buscarBlocoPai(tipo, coords).then(canvasData => {
+      if (canvasData) {
+        tile.onload = () => finish(null);
+        tile.onerror = () => finish(null);
+        tile.src = canvasData;
+      } else {
+        finish(null);
+      }
+    }).catch(() => finish(null));
   }
 });
 window.LocalOfflineTileLayer = LocalOfflineTileLayer;
 
 function criarCamadasMapas() {
+  // keepBuffer: 2 (antes era 100, que travava a RAM e GPU no celular!)
   const opcoesHD = {
-    maxNativeZoom: 20, // Google possui fotos aéreas reais até zoom 20 na região!
+    maxNativeZoom: 20,
     maxZoom: 22,
-    keepBuffer: 100,
+    keepBuffer: 2,
     updateWhenZooming: false,
     updateWhenIdle: true
   };
 
   camadasDisponiveis = {
-    // 1. Google Satélite Híbrido (fotos aéreas HD nativas com nomes de estradas e rios)
     satelite: new LocalOfflineTileLayer('https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
       subdomains: ['0', '1', '2', '3'],
       tipo: 'satelite',
       ...opcoesHD
     }),
-    // 2. Google Relevo / Topografia (curvas de nível e relevo sombreado 3D da mata)
     relevo: new LocalOfflineTileLayer('https://mt{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}', {
       subdomains: ['0', '1', '2', '3'],
       tipo: 'relevo',
       maxNativeZoom: 18,
       maxZoom: 22,
-      keepBuffer: 100
+      keepBuffer: 2,
+      updateWhenZooming: false,
+      updateWhenIdle: true
     }),
-    // 3. OpenStreetMap (Ruas, cidades e vicinais em alta resolução)
     ruas: new LocalOfflineTileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       tipo: 'ruas',
       maxNativeZoom: 19,
       maxZoom: 22,
-      keepBuffer: 100
+      keepBuffer: 2,
+      updateWhenZooming: false,
+      updateWhenIdle: true
     }),
-    // 4. Google Satélite Puro (sem rótulos para ver copas das árvores e clareiras)
     satelite_puro: new LocalOfflineTileLayer('https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
       subdomains: ['0', '1', '2', '3'],
       tipo: 'satelite_puro',
@@ -341,14 +778,12 @@ function criarCamadasMapas() {
 function mudarEstiloMapa(chave) {
   if (!camadasDisponiveis[chave]) return;
 
-  // Remove a camada anterior se estiver no mapa
   Object.keys(camadasDisponiveis).forEach(k => {
     if (k !== chave && map.hasLayer(camadasDisponiveis[k])) {
       map.removeLayer(camadasDisponiveis[k]);
     }
   });
 
-  // Adiciona a nova camada se ainda não estiver
   if (!map.hasLayer(camadasDisponiveis[chave])) {
     camadasDisponiveis[chave].addTo(map);
   }
@@ -356,12 +791,10 @@ function mudarEstiloMapa(chave) {
   camadaAtual = chave;
   localStorage.setItem('sondas_camada_preferida', chave);
 
-  // Atualiza visual dos cards de seleção
   document.querySelectorAll('.layer-option-card').forEach(card => {
     card.classList.toggle('active', card.getAttribute('data-layer') === chave);
   });
 
-  // Atualiza o ícone do botão FAB de camadas
   const fabIcon = document.getElementById('fab-camada-icon');
   const icones = { satelite: '🛰️', relevo: '🏔️', ruas: '🗺️', satelite_puro: '📷' };
   if (fabIcon && icones[chave]) {
@@ -373,202 +806,249 @@ function initMap() {
   const defaultCenter = [-2.445, -54.725];
   const defaultZoom = 11;
 
+  // preferCanvas: true + renderer Canvas para 500+ sondas a 60 FPS!
+  canvasRenderer = L.canvas({ padding: 0.5, tolerance: 10 });
+
   map = L.map('map', {
     zoomControl: false,
     attributionControl: false,
-    maxZoom: 22
+    maxZoom: 22,
+    preferCanvas: true,
+    renderer: canvasRenderer,
+    zoomAnimation: true,
+    fadeAnimation: false,
+    markerZoomAnimation: true
   }).setView(defaultCenter, defaultZoom);
 
-  // Zoom no canto inferior esquerdo (para não conflitar com a coluna tática FAB na direita)
   L.control.zoom({ position: 'bottomleft' }).addTo(map);
 
-  // Fecha gaveta inferior ao tocar em qualquer área livre do mapa
   map.on('click', () => {
     fecharGaveta();
   });
 
   criarCamadasMapas();
 
-  // Ativa a camada preferida salva (padrão: Satélite Híbrido)
   if (!camadasDisponiveis[camadaAtual]) camadaAtual = 'satelite';
   camadasDisponiveis[camadaAtual].addTo(map);
   mudarEstiloMapa(camadaAtual);
 }
 
 // =========================================================
-// 3. CARREGAMENTO DAS SONDAS
+// 4. RENDERIZAÇÃO INCREMENTAL EM CANVAS (60 FPS)
 // =========================================================
-async function carregarSondas() {
-  let carregou = false;
-
-  // 1. Tenta API do servidor local
-  try {
-    const res = await fetch('/api/sondas');
-    if (res.ok) {
-      const dados = await res.json();
-      allSondas = Array.isArray(dados) ? dados : (dados.sondas || []);
-      localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
-      carregou = true;
-    }
-  } catch (err) {}
-
-  // 2. Se não estiver no computador, busca direto do Supabase via 4G/Wi-Fi
-  if (!carregou && navigator.onLine) {
-    try {
-      const resSb = await fetch('https://fiprihngxupdlvluhxht.supabase.co/rest/v1/sondas?select=*', {
-        headers: {
-          'apikey': 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
-          'Authorization': 'Bearer sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV'
-        }
-      });
-      if (resSb.ok) {
-        allSondas = await resSb.json();
-        localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
-        carregou = true;
-      }
-    } catch (errSb) {}
-  }
-
-  // 3. Modo 100% Offline (na mata): Carrega da memória local do celular
-  if (!carregou) {
-    const cache = localStorage.getItem('sondas_cache_local');
-    if (cache) {
-      allSondas = JSON.parse(cache);
-    }
-  }
-
-  atualizarEstatisticas();
-  renderizarMarcadores();
+function criarIconeAoVivo(sonda) {
+  const raw = limparTextoStatus(sonda.status);
+  const emoji = raw.toLowerCase().includes('subida') ? '🚀' : '🔴';
+  return L.divIcon({
+    className: 'live-sonde-wrapper',
+    html: `
+      <div class="live-sonde-pin">
+        <div class="live-sonde-ring"></div>
+        <div class="live-sonde-core">${emoji}</div>
+        <div class="live-sonde-tag">${sonda.codigo}</div>
+      </div>
+    `,
+    iconSize: [36, 36],
+    iconAnchor: [18, 18]
+  });
 }
 
-// =========================================================
-// 4. RENDERIZAÇÃO DE MARCADORES
-// =========================================================
-function criarIconeSonda(status, codigo) {
-  let pinClass = 'pin-pendente';
-  let emoji = '📍';
+function estiloCircleMarker(cat) {
+  const cor = obterCorCategoria(cat);
+  const raio = (cat === 'Recente' || cat === 'Pendente') ? 8 : 6.5;
+  return {
+    renderer: canvasRenderer,
+    radius: raio,
+    fillColor: cor,
+    color: '#ffffff',
+    weight: 2,
+    opacity: 1,
+    fillOpacity: 0.92
+  };
+}
 
-  if (status === 'Coletada') {
-    pinClass = 'pin-coletada';
-    emoji = '✅';
-  } else if (status === 'Recioso') {
-    pinClass = 'pin-recioso';
-    emoji = '⚠️';
-  } else if (status === 'Inviável/Perdida') {
-    pinClass = 'pin-perdida';
-    emoji = '❌';
+function sondaPassaNoFiltro(sonda, termoBusca) {
+  const cat = obterCategoriaStatus(sonda);
+
+  if (!activeStatusFilters.has('todos')) {
+    // O chip "Recente" cobre tanto 'Recente' quanto 'AoVivo'
+    const matchStatus =
+      activeStatusFilters.has(cat) ||
+      (cat === 'AoVivo' && activeStatusFilters.has('Recente'));
+    if (!matchStatus) return false;
   }
 
-  return L.divIcon({
-    className: 'custom-div-icon',
-    html: `<div class="custom-pin ${pinClass}"><span>${emoji}</span></div>`,
-    iconSize: [30, 30],
-    iconAnchor: [15, 30],
-    popupAnchor: [0, -32]
-  });
+  if (termoBusca && !sonda.codigo?.toUpperCase().includes(termoBusca)) {
+    return false;
+  }
+  return true;
 }
 
 function renderizarMarcadores() {
-  // Limpa marcadores anteriores
-  activeMarkers.forEach(m => map.removeLayer(m));
-  activeMarkers = [];
+  if (!map) return;
 
   const termoBusca = (document.getElementById('search-input')?.value || '').trim().toUpperCase();
+  const codigosVisiveis = new Set();
 
-  const filtradas = allSondas.filter(s => {
-    // Filtro por múltiplos status simultâneos
-    if (!activeStatusFilters.has('todos') && !activeStatusFilters.has(s.status)) {
-      return false;
+  for (let i = 0; i < allSondas.length; i++) {
+    const sonda = allSondas[i];
+    if (!sonda.codigo || !sondaPassaNoFiltro(sonda, termoBusca)) continue;
+
+    const codigo = sonda.codigo;
+    const cat = obterCategoriaStatus(sonda);
+    const ehAoVivo = cat === 'AoVivo';
+    const assinatura = `${sonda.latitude}|${sonda.longitude}|${cat}|${obterRotuloStatus(sonda)}`;
+    codigosVisiveis.add(codigo);
+
+    const existente = markerMap.get(codigo);
+    const assinaturaAnterior = markerSignatureMap.get(codigo);
+
+    // Se já está no mapa e nada mudou, pula sem tocar no DOM/Canvas!
+    if (existente && assinaturaAnterior === assinatura) {
+      existente._sondaRef = sonda;
+      continue;
     }
-    // Filtro por busca de código
-    if (termoBusca && !s.codigo?.toUpperCase().includes(termoBusca)) {
-      return false;
+
+    // Se já existe e é do mesmo tipo (Canvas vs DivIcon), apenas move/reestiliza!
+    if (existente && existente._ehAoVivo === ehAoVivo) {
+      existente._sondaRef = sonda;
+      existente.setLatLng([sonda.latitude, sonda.longitude]);
+      if (ehAoVivo) {
+        existente.setIcon(criarIconeAoVivo(sonda));
+      } else {
+        existente.setStyle(estiloCircleMarker(cat));
+      }
+      markerSignatureMap.set(codigo, assinatura);
+      continue;
     }
-    return true;
-  });
 
-  filtradas.forEach(sonda => {
-    if (!sonda.latitude || !sonda.longitude) return;
+    // Se mudou de tipo (ex: deixou de ser Ao Vivo e virou Recente), remove o antigo
+    if (existente) {
+      map.removeLayer(existente);
+      markerMap.delete(codigo);
+      markerSignatureMap.delete(codigo);
+    }
 
-    const icone = criarIconeSonda(sonda.status, sonda.codigo);
-    const marker = L.marker([sonda.latitude, sonda.longitude], { icon: icone });
+    // Cria novo marcador (Canvas leve para sondas paradas; DivIcon pulsante apenas para Ao Vivo)
+    let layer;
+    if (ehAoVivo) {
+      layer = L.marker([sonda.latitude, sonda.longitude], {
+        icon: criarIconeAoVivo(sonda),
+        zIndexOffset: 500
+      });
+    } else {
+      layer = L.circleMarker([sonda.latitude, sonda.longitude], estiloCircleMarker(cat));
+    }
 
-    marker.on('click', () => {
-      abrirGavetaSonda(sonda);
+    layer._ehAoVivo = ehAoVivo;
+    layer._sondaRef = sonda;
+    layer.on('click', (e) => {
+      L.DomEvent.stopPropagation(e);
+      abrirGavetaSonda(layer._sondaRef);
     });
 
-    marker.bindTooltip(`<b>${sonda.codigo}</b><br>${sonda.status}`, {
-      direction: 'top',
-      offset: [0, -28]
-    });
+    layer.addTo(map);
+    markerMap.set(codigo, layer);
+    markerSignatureMap.set(codigo, assinatura);
+  }
 
-    marker.addTo(map);
-    activeMarkers.push(marker);
+  // Remove apenas os marcadores que saíram do filtro/banco
+  markerMap.forEach((layer, codigo) => {
+    if (!codigosVisiveis.has(codigo)) {
+      map.removeLayer(layer);
+      markerMap.delete(codigo);
+      markerSignatureMap.delete(codigo);
+    }
   });
 }
 
 function atualizarEstatisticas() {
   let total = allSondas.length;
+  let aoVivo = 0;
+  let recentes = 0;
   let pendentes = 0;
   let reciosas = 0;
   let coletadas = 0;
   let perdidas = 0;
 
-  allSondas.forEach(s => {
-    if (s.status === 'Pendente') pendentes++;
-    else if (s.status === 'Recioso') reciosas++;
-    else if (s.status === 'Coletada') coletadas++;
-    else if (s.status === 'Inviável/Perdida') perdidas++;
-  });
+  for (let i = 0; i < allSondas.length; i++) {
+    const cat = obterCategoriaStatus(allSondas[i]);
+    if (cat === 'AoVivo') aoVivo++;
+    else if (cat === 'Recente') recentes++;
+    else if (cat === 'Pendente') pendentes++;
+    else if (cat === 'Recioso') reciosas++;
+    else if (cat === 'Coletada') coletadas++;
+    else if (cat === 'Inviável/Perdida') perdidas++;
+  }
 
-  const setHtml = (id, val) => {
+  const setTxt = (id, val) => {
     const el = document.getElementById(id);
-    if (el) el.innerText = val;
+    if (el) el.textContent = String(val);
   };
 
-  setHtml('badge-total-count', total);
-  setHtml('badge-busca-count', pendentes + reciosas);
-  setHtml('badge-pendente-count', pendentes);
-  setHtml('badge-recioso-count', reciosas);
-  setHtml('badge-coletada-count', coletadas);
-  setHtml('badge-perdida-count', perdidas);
+  setTxt('badge-total-count', total);
+  setTxt('badge-busca-count', aoVivo + recentes + pendentes + reciosas);
+  setTxt('badge-recente-count', aoVivo + recentes);
+  setTxt('badge-pendente-count', pendentes);
+  setTxt('badge-recioso-count', reciosas);
+  setTxt('badge-coletada-count', coletadas);
+  setTxt('badge-perdida-count', perdidas);
 }
 
 // =========================================================
 // 5. GAVETA DE DETALHES DA SONDA (DRAWER)
 // =========================================================
-function abrirGavetaSonda(sonda) {
-  selectedSonda = sonda;
+function atualizarConteudoGaveta(sonda) {
+  if (!sonda) return;
 
-  document.getElementById('drawer-codigo').innerText = sonda.codigo || 'Sem Código';
-  
-  // Badge de Status
+  const cat = obterCategoriaStatus(sonda);
+  const rotulo = obterRotuloStatus(sonda);
+
+  document.getElementById('drawer-codigo').textContent = sonda.codigo || 'Sem Código';
+
   const statusEl = document.getElementById('drawer-status-badge');
-  statusEl.innerText = sonda.status;
-  statusEl.className = 'badge ' + 
-    (sonda.status === 'Pendente' ? 'badge-pendente active' :
-     sonda.status === 'Recioso' ? 'badge-recioso active' :
-     sonda.status === 'Coletada' ? 'badge-coletada active' : 'badge-perdida active');
+  statusEl.textContent = rotulo;
+  statusEl.className = 'badge ' +
+    (cat === 'AoVivo' ? 'badge-aovivo active' :
+     cat === 'Recente' ? 'badge-recente active' :
+     cat === 'Pendente' ? 'badge-pendente active' :
+     cat === 'Recioso' ? 'badge-recioso active' :
+     cat === 'Coletada' ? 'badge-coletada active' : 'badge-perdida active');
 
-  document.getElementById('stat-data').innerText = sonda.data || '--';
-  document.getElementById('stat-altitude').innerText = (sonda.altitude !== undefined) ? `${sonda.altitude} m` : '--';
-  document.getElementById('stat-coordenadas').innerText = `${Number(sonda.latitude).toFixed(5)}, ${Number(sonda.longitude).toFixed(5)}`;
-  
-  const vz = sonda.velocidade_vertical !== undefined ? `${sonda.velocidade_vertical} m/s` : '--';
-  const vh = sonda.velocidade_horizontal !== undefined ? `${sonda.velocidade_horizontal} m/s` : '--';
-  document.getElementById('stat-velocidades').innerText = `V: ${vz} | H: ${vh}`;
+  let dataTxt = sonda.data || '--';
+  if (sonda.atualizado_em) {
+    try {
+      const dt = new Date(sonda.atualizado_em);
+      if (!Number.isNaN(dt.getTime())) {
+        const hm = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        dataTxt = `${dataTxt} (${hm})`;
+      }
+    } catch (e) {}
+  }
 
-  // Configura Links de Navegação
+  document.getElementById('stat-data').textContent = dataTxt;
+  document.getElementById('stat-altitude').textContent =
+    (sonda.altitude !== undefined && sonda.altitude !== null) ? `${Math.round(Number(sonda.altitude))} m` : '--';
+  document.getElementById('stat-coordenadas').textContent =
+    `${Number(sonda.latitude).toFixed(5)}, ${Number(sonda.longitude).toFixed(5)}`;
+
+  const vz = (sonda.velocidade_vertical !== undefined && sonda.velocidade_vertical !== null)
+    ? `${Number(sonda.velocidade_vertical).toFixed(1)} m/s` : '--';
+  const vh = (sonda.velocidade_horizontal !== undefined && sonda.velocidade_horizontal !== null)
+    ? `${Number(sonda.velocidade_horizontal).toFixed(1)} m/s` : '--';
+  document.getElementById('stat-velocidades').textContent = `V: ${vz} | H: ${vh}`;
+
   const mapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${sonda.latitude},${sonda.longitude}`;
   document.getElementById('btn-nav-maps').href = mapsUrl;
 
   const geoUrl = `geo:${sonda.latitude},${sonda.longitude}?q=${sonda.latitude},${sonda.longitude}(Sonda_${sonda.codigo})`;
   document.getElementById('btn-nav-offline').href = geoUrl;
+}
 
-  // Atualiza HUD de Caçada se o GPS estiver ativo
+function abrirGavetaSonda(sonda) {
+  selectedSonda = sonda;
+  atualizarConteudoGaveta(sonda);
   atualizarHudCacada();
-
-  // Abre a gaveta
   document.getElementById('sonde-drawer').classList.add('open');
 }
 
@@ -584,70 +1064,82 @@ async function alterarStatus(novoStatus) {
 
   const codigo = selectedSonda.codigo;
   selectedSonda.status = novoStatus;
+  selectedSonda.atualizado_em = new Date().toISOString();
 
-  // Atualiza array local
   const item = allSondas.find(s => s.codigo === codigo);
-  if (item) item.status = novoStatus;
+  if (item) {
+    item.status = novoStatus;
+    item.atualizado_em = selectedSonda.atualizado_em;
+  }
 
-  // Salva no LocalStorage
-  localStorage.setItem('sondas_cache_local', JSON.stringify(allSondas));
+  SyncEngine.salvarCacheLocal();
+  atualizarEstatisticas();
+  renderizarMarcadores();
+  atualizarConteudoGaveta(selectedSonda);
 
-  // Tenta sincronizar com o backend local ou direto com o Supabase
   try {
-    const res = await fetch('/api/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ codigo: codigo, status: novoStatus })
-    });
-    if (!res.ok) throw new Error('Offline local');
-  } catch (e) {
-    if (navigator.onLine) {
+    let enviado = false;
+    if (_localApiDisponivel) {
       try {
-        await fetch(`https://fiprihngxupdlvluhxht.supabase.co/rest/v1/sondas?codigo=eq.${codigo}`, {
+        const res = await fetch('/api/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ codigo, status: novoStatus })
+        });
+        if (res.ok) enviado = true;
+      } catch (e) {}
+    }
+
+    if (!enviado) {
+      if (navigator.onLine) {
+        const resSb = await fetch(`${SUPABASE_URL}/rest/v1/sondas?codigo=eq.${encodeURIComponent(codigo)}`, {
           method: 'PATCH',
           headers: {
-            'apikey': 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
-            'Authorization': 'Bearer sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV',
+            'apikey': SUPABASE_KEY,
+            'Authorization': `Bearer ${SUPABASE_KEY}`,
             'Content-Type': 'application/json',
             'Prefer': 'return=minimal'
           },
-          body: JSON.stringify({ status: novoStatus })
+          body: JSON.stringify({ status: novoStatus, atualizado_em: selectedSonda.atualizado_em })
         });
-      } catch (errSb) {
+        if (!resSb.ok) throw new Error('Supabase PATCH falhou');
+      } else {
         SyncEngine.salvarAlteracaoOffline(codigo, novoStatus);
       }
-    } else {
-      SyncEngine.salvarAlteracaoOffline(codigo, novoStatus);
     }
+  } catch (err) {
+    SyncEngine.salvarAlteracaoOffline(codigo, novoStatus);
   }
-
-  atualizarEstatisticas();
-  renderizarMarcadores();
-  abrirGavetaSonda(selectedSonda);
 }
 
 // =========================================================
-// 7. MODO CAÇADA - GPS DO CAÇADOR & BÚSSOLA ESTILO GOOGLE MAPS
+// 7. MODO CAÇADA - GPS DO CAÇADOR & BÚSSOLA SUAVE (rAF)
 // =========================================================
-let compassHeading = null;
-let compassOrientationListener = null;
-
 function ativarBussolaCelular() {
   if (compassOrientationListener) return;
 
   const processOrientation = (e) => {
     let heading = null;
     if (e.webkitCompassHeading !== undefined) {
-      // iOS
       heading = e.webkitCompassHeading;
     } else if (e.alpha !== null) {
-      // Android Chrome / WebView
       heading = (360 - e.alpha) % 360;
     }
 
-    if (heading !== null && !isNaN(heading)) {
-      compassHeading = Math.round(heading);
-      atualizarRotacaoPonteiro(compassHeading);
+    if (heading !== null && !Number.isNaN(heading)) {
+      const deg = Math.round(heading);
+      // Ignora micro-oscilações < 2° para economizar CPU/GPU
+      if (_lastCompassDeg !== null && Math.abs(deg - _lastCompassDeg) < 2) return;
+      _lastCompassDeg = deg;
+      compassHeading = deg;
+
+      if (!_compassRafPending) {
+        _compassRafPending = true;
+        requestAnimationFrame(() => {
+          _compassRafPending = false;
+          atualizarRotacaoPonteiro(compassHeading);
+        });
+      }
     }
   };
 
@@ -665,6 +1157,7 @@ function desativarBussolaCelular() {
     window.removeEventListener(compassOrientationListener.event, compassOrientationListener.handler, true);
     compassOrientationListener = null;
   }
+  _lastCompassDeg = null;
 }
 
 function atualizarRotacaoPonteiro(graus) {
@@ -672,7 +1165,12 @@ function atualizarRotacaoPonteiro(graus) {
   if (beam) {
     beam.style.transform = `rotate(${graus}deg)`;
   }
-  atualizarHudCacada();
+  // Atualiza texto do HUD no máximo a cada 180ms
+  const now = performance.now();
+  if (now - _lastHudCompassTs > 180) {
+    _lastHudCompassTs = now;
+    atualizarHudCacada();
+  }
 }
 
 function toggleHunterGPS() {
@@ -680,7 +1178,6 @@ function toggleHunterGPS() {
   const icon = document.getElementById('fab-gps-icon');
 
   if (hunterWatchId !== null) {
-    // Desliga GPS e Bússola
     navigator.geolocation.clearWatch(hunterWatchId);
     hunterWatchId = null;
     desativarBussolaCelular();
@@ -697,7 +1194,7 @@ function toggleHunterGPS() {
       btn.classList.remove('active', 'fab-active');
       btn.title = 'Ativar GPS e Radar de Caçada';
     }
-    if (icon) icon.innerText = '🧭';
+    if (icon) icon.textContent = '🧭';
     return;
   }
 
@@ -710,9 +1207,8 @@ function toggleHunterGPS() {
     btn.classList.add('active', 'fab-active');
     btn.title = 'GPS & Bússola Ativos (Toque para desligar)';
   }
-  if (icon) icon.innerText = '🛰️';
+  if (icon) icon.textContent = '🛰️';
 
-  // Inicia detecção contínua da orientação magnética do aparelho
   ativarBussolaCelular();
 
   hunterWatchId = navigator.geolocation.watchPosition(
@@ -726,8 +1222,7 @@ function toggleHunterGPS() {
       const latlng = [hunterPosition.lat, hunterPosition.lon];
 
       if (!hunterMarker) {
-        // Marcador Google Maps com Feixe de Lanterna / Ponteiro de Direção
-        const icon = L.divIcon({
+        const hunterIcon = L.divIcon({
           className: 'google-maps-hunter-wrapper',
           html: `
             <div class="google-hunter-marker">
@@ -742,12 +1237,13 @@ function toggleHunterGPS() {
           iconSize: [60, 60],
           iconAnchor: [30, 30]
         });
-        hunterMarker = L.marker(latlng, { icon: icon }).addTo(map);
+        hunterMarker = L.marker(latlng, { icon: hunterIcon, zIndexOffset: 600 }).addTo(map);
         hunterAccuracyCircle = L.circle(latlng, {
+          renderer: canvasRenderer,
           radius: pos.coords.accuracy,
           color: '#38bdf8',
           fillColor: '#38bdf8',
-          fillOpacity: 0.15,
+          fillOpacity: 0.14,
           weight: 1
         }).addTo(map);
 
@@ -758,8 +1254,7 @@ function toggleHunterGPS() {
         hunterAccuracyCircle.setRadius(pos.coords.accuracy);
       }
 
-      // Se o sensor magnético não fornecer heading, usa o heading do GPS ao caminhar
-      if (pos.coords.heading !== null && !isNaN(pos.coords.heading) && pos.coords.heading >= 0) {
+      if (pos.coords.heading !== null && !Number.isNaN(pos.coords.heading) && pos.coords.heading >= 0) {
         if (compassHeading === null) {
           atualizarRotacaoPonteiro(Math.round(pos.coords.heading));
         }
@@ -777,7 +1272,7 @@ function toggleHunterGPS() {
 }
 
 function calcularDistanciaRumo(lat1, lon1, lat2, lon2) {
-  const R = 6371000; // Raio da Terra em metros
+  const R = 6371000;
   const dLat = (lat2 - lat1) * Math.PI / 180;
   const dLon = (lon2 - lon1) * Math.PI / 180;
   const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
@@ -786,7 +1281,6 @@ function calcularDistanciaRumo(lat1, lon1, lat2, lon2) {
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   const dist = R * c;
 
-  // Rumo / Azimute
   const y = Math.sin(dLon) * Math.cos(lat2 * Math.PI / 180);
   const x = Math.cos(lat1 * Math.PI / 180) * Math.sin(lat2 * Math.PI / 180) -
             Math.sin(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.cos(dLon);
@@ -802,25 +1296,29 @@ function calcularDistanciaRumo(lat1, lon1, lat2, lon2) {
 
 function atualizarHudCacada() {
   const hud = document.getElementById('hunter-hud');
+  if (!hud) return;
 
   if (!hunterPosition || !selectedSonda) {
     hud.style.display = 'none';
-    if (huntTrackingLine) map.removeLayer(huntTrackingLine);
+    if (huntTrackingLine) {
+      map.removeLayer(huntTrackingLine);
+      huntTrackingLine = null;
+    }
     return;
   }
 
-  const pCaçador = [hunterPosition.lat, hunterPosition.lon];
+  const pCacador = [hunterPosition.lat, hunterPosition.lon];
   const pSonda = [selectedSonda.latitude, selectedSonda.longitude];
 
-  // Linha traçada entre o Caçador e a Sonda
   if (!huntTrackingLine) {
-    huntTrackingLine = L.polyline([pCaçador, pSonda], {
+    huntTrackingLine = L.polyline([pCacador, pSonda], {
+      renderer: canvasRenderer,
       color: '#38bdf8',
       weight: 3,
       dashArray: '5, 5'
     }).addTo(map);
   } else {
-    huntTrackingLine.setLatLngs([pCaçador, pSonda]);
+    huntTrackingLine.setLatLngs([pCacador, pSonda]);
   }
 
   const res = calcularDistanciaRumo(
@@ -828,17 +1326,14 @@ function atualizarHudCacada() {
     selectedSonda.latitude, selectedSonda.longitude
   );
 
-  document.getElementById('hud-sonda-nome').innerText = `🎯 Alvo: ${selectedSonda.codigo}`;
-  
-  if (res.distanciaMetros >= 1000) {
-    document.getElementById('hud-distancia').innerText = `${(res.distanciaMetros / 1000).toFixed(2)} km`;
-  } else {
-    document.getElementById('hud-distancia').innerText = `${res.distanciaMetros} m`;
-  }
+  document.getElementById('hud-sonda-nome').textContent = `🎯 Alvo: ${selectedSonda.codigo}`;
+  document.getElementById('hud-distancia').textContent =
+    res.distanciaMetros >= 1000
+      ? `${(res.distanciaMetros / 1000).toFixed(2)} km`
+      : `${res.distanciaMetros} m`;
 
   let rumoTxt = `Rumo: ${res.azimuteGraus}° (${res.pontoCardinal})`;
   if (compassHeading !== null) {
-    // Calcula diferença angular para conferir se o celular está alinhado com o alvo
     const diff = Math.abs((res.azimuteGraus - compassHeading + 180) % 360 - 180);
     if (diff <= 18) {
       rumoTxt += ` • <span style="color:#10b981; font-weight:800;">🎯 NA MIRA!</span>`;
@@ -860,41 +1355,41 @@ async function verTrajetoriaSonda() {
   const predicao = TrajetoriaEngine.calcularPontoQueda(sonda);
   TrajetoriaEngine.plotarPredicao(map, sonda, predicao);
 
-  // Tenta carregar rastro real se houver arquivo de telemetria
-  try {
-    const res = await fetch(`/api/trajetoria/${sonda.codigo}`);
-    if (res.ok) {
-      const pontos = await res.json();
-      if (pontos && pontos.length > 1) {
-        TrajetoriaEngine.plotarRastroTelemetria(map, pontos);
+  if (_localApiDisponivel) {
+    try {
+      const res = await fetch(`/api/trajetoria/${encodeURIComponent(sonda.codigo)}`);
+      if (res.ok) {
+        const pontos = await res.json();
+        if (pontos && pontos.length > 1) {
+          TrajetoriaEngine.plotarRastroTelemetria(map, pontos);
+        }
       }
-    }
-  } catch (e) {
-    console.log('Rastro detalhado de telemetria não disponível para esta sonda.');
+    } catch (e) {}
   }
 
   fecharGaveta();
 }
 
 // =========================================================
-// 9. EVENT LISTENERS & MODAL OFFLINE
+// 9. EVENT LISTENERS & MODAIS
 // =========================================================
 function initEventListeners() {
-  // Filtros de status (Suporte a visualização simultânea e individual)
   const badges = document.querySelectorAll('#filter-badges-row .badge, #filter-badges-row .chip');
 
   function atualizarVisualBadges() {
+    const isBusca =
+      !activeStatusFilters.has('todos') &&
+      BUSCA_STATUS_LIST.every(s => activeStatusFilters.has(s)) &&
+      activeStatusFilters.size === BUSCA_STATUS_LIST.length;
+
     badges.forEach(b => {
       const status = b.getAttribute('data-status');
       if (status === 'busca') {
-        const isBusca = activeStatusFilters.has('Pendente') && 
-                        activeStatusFilters.has('Recioso') && 
-                        activeStatusFilters.size === 2;
         b.classList.toggle('active', isBusca);
       } else if (status === 'todos') {
-        b.classList.toggle('active', activeStatusFilters.has('todos') || activeStatusFilters.size === 4);
+        b.classList.toggle('active', activeStatusFilters.has('todos'));
       } else {
-        b.classList.toggle('active', activeStatusFilters.has(status));
+        b.classList.toggle('active', !isBusca && activeStatusFilters.has(status));
       }
     });
   }
@@ -904,21 +1399,20 @@ function initEventListeners() {
       const status = badge.getAttribute('data-status');
 
       if (status === 'busca') {
-        // Ativa ambos simultaneamente: Pendente e Recioso
-        activeStatusFilters = new Set(['Pendente', 'Recioso']);
+        activeStatusFilters = new Set(BUSCA_STATUS_LIST);
       } else if (status === 'todos') {
         activeStatusFilters = new Set(['todos']);
       } else {
-        // Se estava em "todos", limpa e deixa só o clicado
-        if (activeStatusFilters.has('todos')) {
-          activeStatusFilters.clear();
-        }
+        const eraBusca =
+          BUSCA_STATUS_LIST.every(s => activeStatusFilters.has(s)) &&
+          activeStatusFilters.size === BUSCA_STATUS_LIST.length;
 
-        // Toggle do status específico
-        if (activeStatusFilters.has(status)) {
+        if (activeStatusFilters.has('todos') || eraBusca) {
+          activeStatusFilters = new Set([status]);
+        } else if (activeStatusFilters.has(status)) {
           activeStatusFilters.delete(status);
           if (activeStatusFilters.size === 0) {
-            activeStatusFilters.add('todos');
+            activeStatusFilters = new Set(BUSCA_STATUS_LIST);
           }
         } else {
           activeStatusFilters.add(status);
@@ -932,9 +1426,10 @@ function initEventListeners() {
 
   atualizarVisualBadges();
 
-  // Busca rápida de código e botão de limpar busca
+  // Busca com debounce de 120ms para não engasgar ao digitar
   const searchInput = document.getElementById('search-input');
   const btnClearSearch = document.getElementById('btn-clear-search');
+  let searchDebounce = null;
 
   const atualizarVisibilidadeLimpar = () => {
     if (btnClearSearch) {
@@ -944,7 +1439,8 @@ function initEventListeners() {
 
   searchInput?.addEventListener('input', () => {
     atualizarVisibilidadeLimpar();
-    renderizarMarcadores();
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => renderizarMarcadores(), 120);
   });
 
   btnClearSearch?.addEventListener('click', () => {
@@ -956,20 +1452,31 @@ function initEventListeners() {
     }
   });
 
-  // Alternar recolher/mostrar filtros para tela do mapa 100% limpa
+  // Toque na marca ou botão de sync força atualização imediata
+  document.querySelector('.capsule-brand')?.addEventListener('click', () => {
+    SyncEngine.sincronizar(true);
+    if (!RealtimeEngine.conectado && navigator.onLine) {
+      RealtimeEngine.conectar();
+    }
+  });
+
+  document.getElementById('btn-sync-now')?.addEventListener('click', () => {
+    SyncEngine.sincronizar(true);
+    if (!RealtimeEngine.conectado && navigator.onLine) {
+      RealtimeEngine.conectar();
+    }
+  });
+
   const filterRow = document.getElementById('filter-badges-row');
   const toggleArrow = document.getElementById('toggle-arrow');
   document.getElementById('btn-toggle-filters')?.addEventListener('click', () => {
     if (filterRow) {
       filterRow.classList.toggle('collapsed');
       const isCollapsed = filterRow.classList.contains('collapsed');
-      if (toggleArrow) {
-        toggleArrow.innerText = isCollapsed ? '▸' : '▾';
-      }
+      if (toggleArrow) toggleArrow.textContent = isCollapsed ? '▸' : '▾';
     }
   });
 
-  // Botão FAB Recentralizar Santarém / UFOPA / Caçador
   document.getElementById('btn-recentralizar')?.addEventListener('click', () => {
     if (hunterPosition && selectedSonda) {
       const bounds = L.latLngBounds([
@@ -986,29 +1493,24 @@ function initEventListeners() {
     }
   });
 
-  // Botão FAB GPS Caçador
   document.getElementById('btn-hunter-gps')?.addEventListener('click', toggleHunterGPS);
 
-  // Copiar coordenadas
   document.getElementById('btn-copiar-coords')?.addEventListener('click', () => {
     if (!selectedSonda) return;
     const txt = `${selectedSonda.latitude}, ${selectedSonda.longitude}`;
     navigator.clipboard.writeText(txt).then(() => {
-      alert(`Coordenadas copiadas: ${txt}`);
-    });
+      exibirFeedbackSync(`Copiado: ${txt}`);
+    }).catch(() => alert(`Coordenadas: ${txt}`));
   });
 
-  // Toque na alça da gaveta fecha a gaveta
-  document.querySelector('.drawer-handle-bar')?.addEventListener('click', () => {
-    fecharGaveta();
-  });
+  document.querySelector('.drawer-handle-bar')?.addEventListener('click', fecharGaveta);
 
   // Modal Offline
   const modalOffline = document.getElementById('modal-offline');
   document.getElementById('btn-abrir-offline')?.addEventListener('click', async () => {
     modalOffline.classList.add('open');
     const salvos = await OfflineManager.contarBlocosSalvos();
-    document.getElementById('offline-stats').innerText = `${salvos} blocos de mapa salvos no aparelho.`;
+    document.getElementById('offline-stats').textContent = `${salvos} blocos de mapa salvos no aparelho.`;
   });
 
   document.getElementById('btn-fechar-offline')?.addEventListener('click', () => {
@@ -1023,21 +1525,21 @@ function initEventListeners() {
     const tipo = selectTipo ? selectTipo.value : 'ruas';
 
     btn.disabled = true;
-    btn.innerText = 'Baixando...';
+    btn.textContent = 'Baixando...';
 
-    await OfflineManager.baixarAreaOffline(10, 13, null, (baixados, total, erros) => {
+    await OfflineManager.baixarAreaOffline(10, 13, null, (baixados, total) => {
       const pct = Math.round((baixados / total) * 100);
       progressoEl.style.width = `${pct}%`;
-      statusEl.innerText = `${baixados} de ${total} blocos (${pct}%) baixados.`;
+      statusEl.textContent = `${baixados} de ${total} blocos (${pct}%) baixados.`;
     }, tipo);
 
     btn.disabled = false;
-    btn.innerText = 'Concluído!';
+    btn.textContent = 'Concluído!';
     const salvos = await OfflineManager.contarBlocosSalvos();
-    document.getElementById('offline-stats').innerText = `Total: ${salvos} blocos salvos no aparelho.`;
+    document.getElementById('offline-stats').textContent = `Total: ${salvos} blocos salvos no aparelho.`;
   });
 
-  // Modal Seletor de Camadas (Satélite / Relevo / Ruas)
+  // Modal Camadas
   const modalCamadas = document.getElementById('modal-camadas');
   document.getElementById('btn-mudar-camada')?.addEventListener('click', () => {
     modalCamadas?.classList.add('open');
@@ -1054,21 +1556,17 @@ function initEventListeners() {
       const layerKey = card.getAttribute('data-layer');
       if (layerKey) {
         mudarEstiloMapa(layerKey);
-        setTimeout(() => modalCamadas?.classList.remove('open'), 200);
+        setTimeout(() => modalCamadas?.classList.remove('open'), 150);
       }
     });
   });
 
-  // Detecção Robusta de App Nativo Instalado (Capacitor / Android WebView)
-  const isNativeApp = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) ||
-                      window.location.protocol === 'capacitor:' ||
-                      window.location.hostname === 'localhost' ||
-                      window.location.hostname === '127.0.0.1' ||
-                      navigator.userAgent.includes('wv') ||
-                      window.location.origin.includes('localhost');
+  // Modo App Nativo
+  const isNativeUI = IS_NATIVE_APP ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1';
 
-  // Se já estiver dentro do aplicativo instalado, marca a classe no body e oculta botões de download
-  if (isNativeApp) {
+  if (isNativeUI) {
     document.body.classList.add('is-native-app');
     const btnApk = document.getElementById('btn-abrir-apk');
     if (btnApk) btnApk.style.display = 'none';
@@ -1076,7 +1574,6 @@ function initEventListeners() {
     if (mobileBanner) mobileBanner.style.display = 'none';
   }
 
-  // Modal App APK Android (Apenas para acesso via navegador web)
   const modalApk = document.getElementById('modal-apk');
   document.getElementById('btn-abrir-apk')?.addEventListener('click', () => {
     modalApk?.classList.add('open');
@@ -1091,13 +1588,10 @@ function initEventListeners() {
     if (e.target === modalOffline) modalOffline.classList.remove('open');
   });
 
-  // Banner Flutuante para Celular (APENAS se estiver no navegador comum, nunca no app nativo!)
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const mobileBanner = document.getElementById('mobile-apk-banner');
-  if (isMobile && !isNativeApp && mobileBanner) {
-    setTimeout(() => {
-      mobileBanner.style.display = 'flex';
-    }, 1500);
+  if (isMobile && !isNativeUI && mobileBanner) {
+    setTimeout(() => { mobileBanner.style.display = 'flex'; }, 1500);
     document.getElementById('btn-banner-baixar')?.addEventListener('click', () => {
       modalApk?.classList.add('open');
     });
@@ -1107,3 +1601,10 @@ function initEventListeners() {
   }
 }
 
+// Expõe funções globais usadas em onclick do HTML
+window.abrirGavetaSonda = abrirGavetaSonda;
+window.fecharGaveta = fecharGaveta;
+window.alterarStatus = alterarStatus;
+window.verTrajetoriaSonda = verTrajetoriaSonda;
+window.SyncEngine = SyncEngine;
+window.RealtimeEngine = RealtimeEngine;

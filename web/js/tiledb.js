@@ -1,7 +1,6 @@
 /**
  * Sondas 2.0 - TileDB (Armazenamento Nativo IndexedDB com Fallback Canvas)
- * Garante que o mapa NUNCA fique preto quando estiver offline no celular.
- * Salva tiles automaticamente e escala blocos pais quando um zoom não existir.
+ * Otimizado para 60 FPS: nunca bloqueia a thread principal e evita erros repetidos de CORS.
  */
 
 const TileDB = {
@@ -9,6 +8,9 @@ const TileDB = {
   DB_VERSION: 1,
   STORE_NAME: 'tiles',
   db: null,
+  _corsBlockedHosts: new Set(),
+  _saveQueue: [],
+  _saving: false,
 
   async init() {
     if (this.db) return this.db;
@@ -65,28 +67,75 @@ const TileDB = {
     }
   },
 
+  /**
+   * Agenda o salvamento do tile em tempo ocioso (nunca trava o scroll/zoom do mapa).
+   * Se o host não permitir CORS (ex: Google Tiles sem header CORS), marca o host e não tenta mais.
+   */
   salvarTileDaImg(key, img) {
     try {
-      if (!img.complete || img.naturalWidth === 0) return;
-      const canvas = document.createElement('canvas');
-      canvas.width = 256;
-      canvas.height = 256;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, 256, 256);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-      this.salvarTile(key, dataUrl);
-    } catch (e) {
-      // Ignora erro de CORS se o servidor não permitir canvas toDataURL
+      if (!img || !img.complete || img.naturalWidth === 0 || !img.src) return;
+      let host = '';
+      try {
+        host = new URL(img.src).hostname;
+      } catch (e) {
+        return;
+      }
+      if (this._corsBlockedHosts.has(host)) return;
+
+      // Limita fila para não acumular memória durante pan rápido
+      if (this._saveQueue.length > 24) return;
+      this._saveQueue.push({ key, img, host });
+      this._processarFila();
+    } catch (e) {}
+  },
+
+  _processarFila() {
+    if (this._saving || this._saveQueue.length === 0) return;
+    this._saving = true;
+
+    const executar = () => {
+      const item = this._saveQueue.shift();
+      if (!item) {
+        this._saving = false;
+        return;
+      }
+
+      if (!this._corsBlockedHosts.has(item.host)) {
+        try {
+          if (item.img.complete && item.img.naturalWidth > 0) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256;
+            canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(item.img, 0, 0, 256, 256);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+            this.salvarTile(item.key, dataUrl);
+          }
+        } catch (e) {
+          // Host sem CORS (SecurityError) — nunca mais desperdiça CPU neste host
+          this._corsBlockedHosts.add(item.host);
+        }
+      }
+
+      this._saving = false;
+      if (this._saveQueue.length > 0) {
+        this._processarFila();
+      }
+    };
+
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(executar, { timeout: 1200 });
+    } else {
+      setTimeout(executar, 60);
     }
   },
 
   /**
    * Se o bloco exato não estiver salvo no aparelho, busca o bloco-pai
    * em zooms menores (até 4 níveis) e corta/estica no Canvas.
-   * Isso IMPEDE que a tela fique preta!
    */
   async buscarBlocoPai(tipo, coords) {
-    for (let delta = 1; delta <= 5; delta++) {
+    for (let delta = 1; delta <= 4; delta++) {
       const pz = coords.z - delta;
       if (pz < 5) break;
 
@@ -102,22 +151,18 @@ const TileDB = {
           pImg.onload = () => {
             try {
               const canvas = document.createElement('canvas');
-              // Canvas 512x512 para suavização bicúbica de alta fidelidade
-              canvas.width = 512;
-              canvas.height = 512;
+              canvas.width = 256;
+              canvas.height = 256;
               const ctx = canvas.getContext('2d');
-
-              // Ativa suavização bicúbica para zoom de alta definição
               ctx.imageSmoothingEnabled = true;
-              ctx.imageSmoothingQuality = 'high';
+              ctx.imageSmoothingQuality = 'medium';
 
               const subSize = 256 / fator;
               const sx = (coords.x % fator) * subSize;
               const sy = (coords.y % fator) * subSize;
 
-              // Desenha a sub-região do pai interpolada em 512x512
-              ctx.drawImage(pImg, sx, sy, subSize, subSize, 0, 0, 512, 512);
-              resolve(canvas.toDataURL('image/jpeg', 0.93));
+              ctx.drawImage(pImg, sx, sy, subSize, subSize, 0, 0, 256, 256);
+              resolve(canvas.toDataURL('image/jpeg', 0.85));
             } catch (err) {
               resolve(null);
             }

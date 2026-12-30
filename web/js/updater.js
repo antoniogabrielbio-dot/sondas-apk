@@ -1,19 +1,17 @@
 /**
- * Auto-Updater Over-The-Air (OTA) do Sondas 2.0
- * Baixa e aplica melhorias de código/interface automaticamente pela internet
- * sem que o usuário precise reinstalar o APK.
+ * Auto-Updater Over-The-Air (OTA) do Sondas 2.0 (v5.0.0)
+ * Baixa e persiste CSS e hotfixes JS no armazenamento local e reaplica em toda abertura.
  */
 const AppUpdater = {
+  APP_VERSION: '5.0.0',
   MANIFEST_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/version.json',
   BASE_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/',
 
   iniciar() {
-    // Carrega melhorias salvas no armazenamento local se existirem
     this.aplicarCacheLocal();
 
-    // Verifica novas versões na nuvem se estiver conectado
     if (navigator.onLine) {
-      setTimeout(() => this.verificarAtualizacao(), 2500);
+      setTimeout(() => this.verificarAtualizacao(), 3000);
     }
 
     window.addEventListener('online', () => {
@@ -24,7 +22,12 @@ const AppUpdater = {
   aplicarCacheLocal() {
     try {
       const versaoSalva = localStorage.getItem('sondas_ota_version');
-      if (!versaoSalva) return;
+      // Se o APK embutido já for igual ou mais novo que o cache OTA antigo, limpa cache obsoleto
+      if (!versaoSalva || this._compararVersoes(this.APP_VERSION, versaoSalva) >= 0) {
+        localStorage.removeItem('sondas_ota_css');
+        localStorage.removeItem('sondas_ota_js');
+        return;
+      }
 
       const css = localStorage.getItem('sondas_ota_css');
       if (css) {
@@ -36,40 +39,80 @@ const AppUpdater = {
         }
         style.textContent = css;
       }
+
+      const jsPatch = localStorage.getItem('sondas_ota_js');
+      if (jsPatch && jsPatch.trim().length > 0) {
+        try {
+          (new Function(jsPatch))();
+        } catch (errJs) {
+          console.warn('[OTA] Erro ao aplicar patch JS salvo:', errJs);
+        }
+      }
     } catch (e) {
       console.warn('[OTA] Erro ao carregar cache local:', e);
     }
   },
 
+  _limparVersao(v) {
+    const match = String(v || '0.0.0').match(/\d+(\.\d+)*/);
+    return match ? match[0] : '0.0.0';
+  },
+
+  _compararVersoes(a, b) {
+    const pa = this._limparVersao(a).split('.').map(Number);
+    const pb = this._limparVersao(b).split('.').map(Number);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const na = pa[i] || 0;
+      const nb = pb[i] || 0;
+      if (na > nb) return 1;
+      if (na < nb) return -1;
+    }
+    return 0;
+  },
+
   async verificarAtualizacao() {
     try {
       const url = `${this.MANIFEST_URL}?_nocache=${Date.now()}`;
-      const res = await fetch(url);
+      const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) return;
 
       const manifest = await res.json();
-      const versaoLocal = localStorage.getItem('sondas_ota_version') || '1.0.0';
+      const versaoRemota = this._limparVersao(manifest.version);
+      const versaoAtual = localStorage.getItem('sondas_ota_version') || this.APP_VERSION;
+      const baseVersao = this._compararVersoes(this.APP_VERSION, versaoAtual) >= 0
+        ? this.APP_VERSION
+        : versaoAtual;
 
-      if (manifest.version && manifest.version !== versaoLocal) {
-        console.log(`[OTA] Atualização encontrada: v${manifest.version} (Atual: v${versaoLocal})`);
-        await this.baixarEAtualizar(manifest);
+      if (this._compararVersoes(versaoRemota, baseVersao) > 0) {
+        console.log(`[OTA] Nova versão encontrada: v${versaoRemota} (Atual: v${baseVersao})`);
+        await this.baixarEAtualizar(manifest, versaoRemota);
       }
     } catch (err) {
       console.log('[OTA] Sem atualizações no momento:', err.message);
     }
   },
 
-  async baixarEAtualizar(manifest) {
+  async baixarEAtualizar(manifest, versaoLimpa) {
     try {
-      // Baixa CSS e JS atualizados
-      const resCss = await fetch(`${this.BASE_URL}css/style.css?_t=${Date.now()}`);
-      if (resCss.ok) {
-        const cssContent = await resCss.text();
+      const ts = Date.now();
+      const [resCss, resPatch] = await Promise.allSettled([
+        fetch(`${this.BASE_URL}css/style.css?_t=${ts}`, { cache: 'no-store' }),
+        fetch(`${this.BASE_URL}js/ota_patch.js?_t=${ts}`, { cache: 'no-store' })
+      ]);
+
+      if (resCss.status === 'fulfilled' && resCss.value.ok) {
+        const cssContent = await resCss.value.text();
         localStorage.setItem('sondas_ota_css', cssContent);
       }
 
-      localStorage.setItem('sondas_ota_version', manifest.version);
-      this.exibirAvisoSucesso(manifest.version);
+      if (resPatch.status === 'fulfilled' && resPatch.value.ok) {
+        const jsContent = await resPatch.value.text();
+        localStorage.setItem('sondas_ota_js', jsContent);
+      }
+
+      localStorage.setItem('sondas_ota_version', versaoLimpa);
+      this.exibirAvisoSucesso(versaoLimpa);
     } catch (e) {
       console.warn('[OTA] Falha ao baixar arquivos da atualização:', e);
     }
@@ -89,7 +132,7 @@ const AppUpdater = {
 
     toast.innerHTML = `
       <div style="display:flex; align-items:center; gap:10px;">
-        <span style="font-size:1.4rem;">✨</span>
+        <span style="font-size:1.4em;">✨</span>
         <div style="display:flex; flex-direction:column;">
           <b style="color:#10b981; font-size:0.9rem;">App Atualizado (v${versao})!</b>
           <span style="color:#94a3b8; font-size:0.75rem;">Melhorias carregadas pela nuvem.</span>

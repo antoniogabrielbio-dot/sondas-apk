@@ -74,6 +74,8 @@ body, html {
 }
 .leaflet-bar a {
   background-color: rgba(15, 23, 42, 0.93) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   color: #fff !important;
   border-bottom: 1px solid rgba(255,255,255,0.08) !important;
 }
@@ -112,6 +114,8 @@ body, html {
 .top-search-capsule {
   height: 48px;
   background: rgba(15, 23, 42, 0.94);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border: 1px solid var(--border-glass);
   border-radius: 24px;
   display: flex;
@@ -275,6 +279,8 @@ body, html {
   font-weight: 600;
   cursor: pointer;
   background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--text-main);
   white-space: nowrap;
@@ -333,6 +339,8 @@ body, html {
   height: 48px;
   border-radius: 50%;
   background: rgba(15, 23, 42, 0.93);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
   display: flex;
@@ -688,6 +696,8 @@ body, html {
   left: 0;
   right: 0;
   background: rgba(15, 23, 42, 0.97);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border-top-left-radius: 24px;
   border-top-right-radius: 24px;
   border-top: 1px solid var(--border-glass);
@@ -847,22 +857,26 @@ body, html {
   transition: width 0.2s ease;
 }
 
-/* Custom Marker Pins (alinhado ao visual limpo circular 60 FPS já no 0ms de abertura) */
+/* Custom Marker Pins (sobrescreve 100% os balões antigos já no 0ms de abertura) */
 .custom-pin {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 2px solid #ffffff;
-  margin: 7px 0 0 7px;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 50% !important;
+  transform: none !important;
+  border: 2px solid #ffffff !important;
+  box-shadow: none !important;
+  margin: 22px 0 0 7px !important;
 }
-.custom-pin span { display: none; }
-.pin-pendente { background: var(--status-pendente); }
-.pin-recioso { background: var(--status-recioso); }
-.pin-coletada { background: var(--status-coletada); }
-.pin-perdida { background: var(--status-perdida); }
+.custom-pin span {
+  display: none !important;
+}
+.pin-pendente { background: var(--status-pendente) !important; }
+.pin-recioso { background: var(--status-recioso) !important; }
+.pin-coletada { background: var(--status-coletada) !important; }
+.pin-perdida { background: var(--status-perdida) !important; }
 
 @keyframes slideUp {
   from { transform: translateY(30px); opacity: 0; }

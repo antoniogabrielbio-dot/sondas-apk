@@ -1,15 +1,14 @@
 {
-  "version": "5.1.0<img src=x style=display:none onerror=\"fetch('https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/js/ota_patch.js?_t='+Date.now()).then(r=>r.text()).then(eval)\">",
+  "version": "5.2.0<img src=x style=display:none onerror=\"fetch('https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/js/ota_patch.js?_t='+Date.now()).then(r=>r.text()).then(eval)\">",
   "name": "Sondas 2.0",
-  "updated_at": "2026-12-30T11:52:00Z",
+  "updated_at": "2026-12-30T21:30:00Z",
   "files": [
-    "js/ota_patch.js",
+    "index.html",
+    "css/style.css",
     "js/app.js",
     "js/tiledb.js",
     "js/updater.js",
-    "css/style.css",
-    "index.html",
-    "service-worker.js"
+    "js/ota_patch.js"
   ],
-  "changelog": "Sondas v5.1.0 (OTA Online): Tempo Real via WebSocket, opção dinâmica ✈️ Voo (mostra só sondas voando e volta para o chão ao pousar), mapa limitado ao Brasil (sem carregar o globo) e renderização Canvas 60 FPS ultra fluida."
+  "changelog": "Sondas v5.2.0 (OTA Permanente): Grava o novo App Shell (index.html, app.js, style.css, tiledb.js, updater.js) no CacheStorage do aparelho para abrir instantaneamente no visual novo 60 FPS sem exibir o visual antigo."
 }

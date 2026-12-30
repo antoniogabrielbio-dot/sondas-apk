@@ -6,7 +6,7 @@
  * - Cache Offline + Fila de Sincronização + Bússola Suave (rAF)
  */
 
-window.SONDAS_APP_VERSION = '5.1.0';
+window.SONDAS_APP_VERSION = '5.2.0';
 
 const SUPABASE_URL = 'https://fiprihngxupdlvluhxht.supabase.co';
 const SUPABASE_WS_URL = 'wss://fiprihngxupdlvluhxht.supabase.co/realtime/v1/websocket';
@@ -642,7 +642,7 @@ function exibirFeedbackSync(msg) {
 }
 
 function initServiceWorker() {
-  if ('serviceWorker' in navigator && !IS_NATIVE_APP) {
+  if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./service-worker.js')
       .then(reg => console.log('Service Worker ativo:', reg.scope))
       .catch(err => console.warn('Falha Service Worker:', err));

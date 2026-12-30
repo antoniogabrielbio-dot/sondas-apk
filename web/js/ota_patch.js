@@ -1,14 +1,14 @@
 /**
- * OTA Online v5.1.0 - Sondas 2.0 (Aplicação direta sem reinstalar APK!)
- * 1. Recepção em TEMPO REAL via Supabase Realtime (WebSocket) + polling inteligente
- * 2. Modo dinâmico "✈️ Voo": aparece só quando há sonda voando/caindo; ao clicar mostra só ela;
- *    quando cai, remove "✈️ Voo" e volta automaticamente para as sondas no chão
- * 3. Limita o mapa ao Brasil (minZoom 4, maxBounds Brasil, noWrap: true) — não carrega o globo inteiro
- * 4. Renderização 60 FPS em Canvas GPU + Diff Incremental + keepBuffer: 2 + fim do lag de CORS/blur
- * 5. Auto-persistência: mantém o OTA online ativo a cada abertura do app sem exigir novo APK
+ * OTA Online v5.2.0 - Sondas 2.0 (Instalação Permanente no Cache do App — sem reinstalar APK!)
+ * 1. Grava os arquivos novos (index.html, app.js, style.css, tiledb.js, updater.js) direto no
+ *    CacheStorage do Service Worker com os Content-Types corretos -> nas próximas aberturas o app
+ *    JÁ ABRE INSTANTANEAMENTE no visual novo 60 FPS (mesmo offline, sem mostrar o visual antigo!).
+ * 2. Aplica também imediatamente na sessão atual: Realtime WebSocket, modo dinâmico "✈️ Voo",
+ *    mapa limitado ao Brasil e renderização Canvas 60 FPS.
  */
 (function () {
-  const OTA_VER = '5.1.0';
+  const OTA_VER = '5.2.0';
+  const BASE_RAW_URL = 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/';
 
   // Remove imediatamente o toast bruto do updater antigo (para não travar na tela)
   try {
@@ -16,19 +16,97 @@
     if (oldToast) oldToast.remove();
   } catch (e) {}
 
-  // Se o app já for nativamente v5.1.0+, não precisa aplicar patch legado
+  // Se o app já abriu nativamente na v5.2.0+, não precisa aplicar patch legado
   if (window.SONDAS_APP_VERSION === OTA_VER) {
     return;
   }
 
   // Evita dupla execução na mesma sessão
-  if (window.__SONDAS_OTA_510_APPLIED) return;
-  window.__SONDAS_OTA_510_APPLIED = true;
+  if (window.__SONDAS_OTA_520_APPLIED) return;
+  window.__SONDAS_OTA_520_APPLIED = true;
 
-  // Mantém o mecanismo OTA online ativo em toda abertura futura do APK já instalado
+  // Garante persistência caso o Service Worker ainda não esteja pronto nesta abertura
   try {
     localStorage.setItem('sondas_ota_version', 'ota-online-auto');
   } catch (e) {}
+
+  // =========================================================
+  // INSTALAÇÃO PERMANENTE NO CACHESTORAGE DO SERVICE WORKER
+  // (Faz o app JÁ ABRIR no visual novo instantaneamente!)
+  // =========================================================
+  async function instalarAppShellPermanente() {
+    if (!('caches' in window)) return false;
+
+    const arquivos = [
+      { remote: 'index.html', keys: ['./', './index.html'], mime: 'text/html; charset=utf-8', check: '<!DOCTYPE html>' },
+      { remote: 'css/style.css', keys: ['./css/style.css'], mime: 'text/css; charset=utf-8', check: ':root' },
+      { remote: 'js/app.js', keys: ['./js/app.js'], mime: 'application/javascript; charset=utf-8', check: 'SONDAS_APP_VERSION' },
+      { remote: 'js/tiledb.js', keys: ['./js/tiledb.js'], mime: 'application/javascript; charset=utf-8', check: 'TileDB' },
+      { remote: 'js/updater.js', keys: ['./js/updater.js'], mime: 'application/javascript; charset=utf-8', check: 'AppUpdater' }
+    ];
+
+    try {
+      const ts = Date.now();
+      const baixados = [];
+
+      // Baixa e valida todos os arquivos de forma atômica antes de alterar o cache
+      for (const item of arquivos) {
+        const res = await fetch(`${BASE_RAW_URL}${item.remote}?_t=${ts}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status} ao baixar ${item.remote}`);
+        const texto = await res.text();
+        if (!texto || !texto.includes(item.check)) {
+          throw new Error(`Validação falhou para ${item.remote}`);
+        }
+        baixados.push({ item, texto });
+      }
+
+      // Garante que o Service Worker esteja registrado
+      if ('serviceWorker' in navigator) {
+        try {
+          await navigator.serviceWorker.register('./service-worker.js');
+        } catch (e) {}
+      }
+
+      // Encontra todos os caches do app (exceto o cache de tiles do mapa)
+      const existentes = await caches.keys();
+      const alvos = existentes.filter(name => name !== 'sondas-v2-tiles');
+      if (!alvos.includes('sondas-v2.6-cache')) {
+        alvos.push('sondas-v2.6-cache');
+      }
+
+      for (const cacheName of alvos) {
+        const cache = await caches.open(cacheName);
+
+        // Remove lixo antigo de chamadas REST/GitHub acumuladas no cache
+        try {
+          const reqs = await cache.keys();
+          for (const req of reqs) {
+            if (req.url.includes('supabase.co') || req.url.includes('githubusercontent.com')) {
+              await cache.delete(req);
+            }
+          }
+        } catch (e) {}
+
+        for (const { item, texto } of baixados) {
+          for (const relKey of item.keys) {
+            const absUrl = new URL(relKey, window.location.href).href;
+            await cache.put(absUrl, new Response(texto, {
+              status: 200,
+              statusText: 'OK',
+              headers: { 'Content-Type': item.mime }
+            }));
+          }
+        }
+      }
+
+      localStorage.setItem('sondas_ota_installed_ver', OTA_VER);
+      console.log('[OTA v5.2.0] App Shell gravado permanentemente no CacheStorage! Próxima abertura já inicia direto na v5.2.0.');
+      return true;
+    } catch (err) {
+      console.warn('[OTA v5.2.0] Não foi possível gravar App Shell permanente:', err);
+      return false;
+    }
+  }
 
   // Aplica imediatamente o CSS otimizado já baixado (sem blur pesado + estilos novos)
   try {
@@ -737,19 +815,20 @@
     };
   }
 
-  // Inicia imediatamente!
+  // Inicia imediatamente e grava o novo visual permanentemente no CacheStorage!
   if (navigator.onLine) rtConectar();
   window.atualizarEstatisticas();
   window.renderizarMarcadores();
   otaSync(false);
 
-  // Mostra aviso limpo apenas UMA vez quando o usuário recebe a v5.1.0 pela primeira vez
-  try {
-    if (localStorage.getItem('sondas_ota_notified_ver') !== OTA_VER) {
-      localStorage.setItem('sondas_ota_notified_ver', OTA_VER);
-      mostrarToast('✨ Sondas v5.1.0 atualizado online!', 'Tempo real, modo ✈️ Voo e mapa Brasil 60 FPS ativos.');
-    }
-  } catch (e) {}
+  instalarAppShellPermanente().then((salvo) => {
+    try {
+      if (salvo && localStorage.getItem('sondas_ota_notified_ver') !== OTA_VER) {
+        localStorage.setItem('sondas_ota_notified_ver', OTA_VER);
+        mostrarToast('✨ v5.2.0 salvo no aparelho!', 'Nas próximas vezes já abre direto no visual novo.');
+      }
+    } catch (e) {}
+  });
 
-  console.log('[OTA v5.1.0] Atualização online aplicada com sucesso!');
+  console.log('[OTA v5.2.0] Atualização online aplicada com sucesso!');
 })();

@@ -6,11 +6,15 @@
  * - Cache Offline + Fila de Sincronização + Bússola Suave (rAF)
  */
 
-window.SONDAS_APP_VERSION = '5.0.0';
+window.SONDAS_APP_VERSION = '5.1.0';
 
 const SUPABASE_URL = 'https://fiprihngxupdlvluhxht.supabase.co';
 const SUPABASE_WS_URL = 'wss://fiprihngxupdlvluhxht.supabase.co/realtime/v1/websocket';
 const SUPABASE_KEY = 'sb_publishable_ToQhrymy2DktpzHdhty-AQ_U8SSg8MV';
+
+// Limites geográficos do Brasil (evita carregar o globo inteiro ao tirar o zoom)
+const BRASIL_BOUNDS_ARR = [[-34.5, -75.0], [6.5, -33.0]];
+let BRASIL_BOUNDS = null;
 
 let map = null;
 let canvasRenderer = null;
@@ -20,9 +24,11 @@ let markerMap = new Map();
 let markerSignatureMap = new Map();
 let selectedSonda = null;
 
-// Padrão "Em Busca": mostra Ao Vivo, Recentes, Pendentes e Reciosas!
-const BUSCA_STATUS_LIST = ['AoVivo', 'Recente', 'Pendente', 'Recioso'];
+// Padrão "Em Busca": mostra sondas no chão aguardando resgate (Recente, Pendente, Recioso)
+const BUSCA_STATUS_LIST = ['Recente', 'Pendente', 'Recioso'];
 let activeStatusFilters = new Set(BUSCA_STATUS_LIST);
+let modoVooAtivo = false;
+let _tinhaSondaEmVoo = false;
 
 // GPS do Caçador & Bússola
 let hunterMarker = null;
@@ -58,7 +64,7 @@ function limparTextoStatus(raw) {
 
 function isStatusAoVivoTexto(status) {
   const s = (status || '').toLowerCase();
-  return s.includes('caindo') || s.includes('subida') || s.includes('voo') || s.includes('ao vivo');
+  return s.includes('caindo') || s.includes('subida') || s.includes('voo') || s.includes('voando') || s.includes('ao vivo');
 }
 
 /**
@@ -735,11 +741,14 @@ const LocalOfflineTileLayer = L.TileLayer.extend({
 window.LocalOfflineTileLayer = LocalOfflineTileLayer;
 
 function criarCamadasMapas() {
-  // keepBuffer: 2 (antes era 100, que travava a RAM e GPU no celular!)
+  // keepBuffer: 2 + bounds Brasil + noWrap: true -> nunca carrega o globo inteiro!
   const opcoesHD = {
     maxNativeZoom: 20,
     maxZoom: 22,
+    minZoom: 4,
     keepBuffer: 2,
+    noWrap: true,
+    bounds: BRASIL_BOUNDS,
     updateWhenZooming: false,
     updateWhenIdle: true
   };
@@ -755,7 +764,10 @@ function criarCamadasMapas() {
       tipo: 'relevo',
       maxNativeZoom: 18,
       maxZoom: 22,
+      minZoom: 4,
       keepBuffer: 2,
+      noWrap: true,
+      bounds: BRASIL_BOUNDS,
       updateWhenZooming: false,
       updateWhenIdle: true
     }),
@@ -763,7 +775,10 @@ function criarCamadasMapas() {
       tipo: 'ruas',
       maxNativeZoom: 19,
       maxZoom: 22,
+      minZoom: 4,
       keepBuffer: 2,
+      noWrap: true,
+      bounds: BRASIL_BOUNDS,
       updateWhenZooming: false,
       updateWhenIdle: true
     }),
@@ -806,13 +821,17 @@ function initMap() {
   const defaultCenter = [-2.445, -54.725];
   const defaultZoom = 11;
 
-  // preferCanvas: true + renderer Canvas para 500+ sondas a 60 FPS!
+  BRASIL_BOUNDS = L.latLngBounds(BRASIL_BOUNDS_ARR[0], BRASIL_BOUNDS_ARR[1]);
   canvasRenderer = L.canvas({ padding: 0.5, tolerance: 10 });
 
   map = L.map('map', {
     zoomControl: false,
     attributionControl: false,
+    minZoom: 4,
     maxZoom: 22,
+    maxBounds: BRASIL_BOUNDS,
+    maxBoundsViscosity: 1.0,
+    worldCopyJump: false,
     preferCanvas: true,
     renderer: canvasRenderer,
     zoomAnimation: true,
@@ -870,12 +889,11 @@ function estiloCircleMarker(cat) {
 function sondaPassaNoFiltro(sonda, termoBusca) {
   const cat = obterCategoriaStatus(sonda);
 
-  if (!activeStatusFilters.has('todos')) {
-    // O chip "Recente" cobre tanto 'Recente' quanto 'AoVivo'
-    const matchStatus =
-      activeStatusFilters.has(cat) ||
-      (cat === 'AoVivo' && activeStatusFilters.has('Recente'));
-    if (!matchStatus) return false;
+  // Modo VOO: exibe SOMENTE a(s) sonda(s) voando/caindo agora (nenhuma do chão)
+  if (modoVooAtivo) {
+    if (cat !== 'AoVivo') return false;
+  } else if (!activeStatusFilters.has('todos')) {
+    if (!activeStatusFilters.has(cat)) return false;
   }
 
   if (termoBusca && !sonda.codigo?.toUpperCase().includes(termoBusca)) {
@@ -986,13 +1004,33 @@ function atualizarEstatisticas() {
     if (el) el.textContent = String(val);
   };
 
+  setTxt('badge-voo-count', aoVivo);
   setTxt('badge-total-count', total);
-  setTxt('badge-busca-count', aoVivo + recentes + pendentes + reciosas);
-  setTxt('badge-recente-count', aoVivo + recentes);
+  setTxt('badge-busca-count', recentes + pendentes + reciosas);
+  setTxt('badge-recente-count', recentes);
   setTxt('badge-pendente-count', pendentes);
   setTxt('badge-recioso-count', reciosas);
   setTxt('badge-coletada-count', coletadas);
   setTxt('badge-perdida-count', perdidas);
+
+  // Controla visibilidade dinâmica da opção ✈️ Voo
+  const chipVoo = document.getElementById('chip-voo');
+  if (chipVoo) {
+    chipVoo.style.display = aoVivo > 0 ? '' : 'none';
+  }
+
+  // Se havia sonda em voo e ela acabou de cair, tira a opção Voo e volta para as do chão!
+  if (aoVivo === 0 && modoVooAtivo) {
+    modoVooAtivo = false;
+    activeStatusFilters = new Set(BUSCA_STATUS_LIST);
+    if (typeof window.__atualizarVisualBadges === 'function') {
+      window.__atualizarVisualBadges();
+    }
+    if (_tinhaSondaEmVoo) {
+      exibirFeedbackSync('🎈 Sonda pousou! Mostrando sondas no chão.');
+    }
+  }
+  _tinhaSondaEmVoo = aoVivo > 0;
 }
 
 // =========================================================
@@ -1378,36 +1416,55 @@ function initEventListeners() {
 
   function atualizarVisualBadges() {
     const isBusca =
+      !modoVooAtivo &&
       !activeStatusFilters.has('todos') &&
       BUSCA_STATUS_LIST.every(s => activeStatusFilters.has(s)) &&
       activeStatusFilters.size === BUSCA_STATUS_LIST.length;
 
     badges.forEach(b => {
       const status = b.getAttribute('data-status');
-      if (status === 'busca') {
+      if (status === 'voo') {
+        b.classList.toggle('active', modoVooAtivo);
+      } else if (status === 'busca') {
         b.classList.toggle('active', isBusca);
       } else if (status === 'todos') {
-        b.classList.toggle('active', activeStatusFilters.has('todos'));
+        b.classList.toggle('active', !modoVooAtivo && activeStatusFilters.has('todos'));
       } else {
-        b.classList.toggle('active', !isBusca && activeStatusFilters.has(status));
+        b.classList.toggle('active', !modoVooAtivo && !isBusca && activeStatusFilters.has(status));
       }
     });
   }
+  window.__atualizarVisualBadges = atualizarVisualBadges;
 
   badges.forEach(badge => {
     badge.addEventListener('click', () => {
       const status = badge.getAttribute('data-status');
 
-      if (status === 'busca') {
+      if (status === 'voo') {
+        modoVooAtivo = !modoVooAtivo;
+        if (!modoVooAtivo) {
+          activeStatusFilters = new Set(BUSCA_STATUS_LIST);
+        } else {
+          // Centraliza automaticamente na sonda que está voando
+          const voando = allSondas.find(s => obterCategoriaStatus(s) === 'AoVivo');
+          if (voando && map) {
+            map.setView([voando.latitude, voando.longitude], Math.max(map.getZoom(), 12), { animate: true });
+          }
+        }
+      } else if (status === 'busca') {
+        modoVooAtivo = false;
         activeStatusFilters = new Set(BUSCA_STATUS_LIST);
       } else if (status === 'todos') {
+        modoVooAtivo = false;
         activeStatusFilters = new Set(['todos']);
       } else {
         const eraBusca =
+          !modoVooAtivo &&
           BUSCA_STATUS_LIST.every(s => activeStatusFilters.has(s)) &&
           activeStatusFilters.size === BUSCA_STATUS_LIST.length;
 
-        if (activeStatusFilters.has('todos') || eraBusca) {
+        if (modoVooAtivo || activeStatusFilters.has('todos') || eraBusca) {
+          modoVooAtivo = false;
           activeStatusFilters = new Set([status]);
         } else if (activeStatusFilters.has(status)) {
           activeStatusFilters.delete(status);

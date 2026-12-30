@@ -3,7 +3,7 @@
  * Baixa e persiste CSS e hotfixes JS no armazenamento local e reaplica em toda abertura.
  */
 const AppUpdater = {
-  APP_VERSION: '5.0.0',
+  APP_VERSION: '5.1.0',
   MANIFEST_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/version.json',
   BASE_URL: 'https://raw.githubusercontent.com/antoniogabrielbio-dot/sondas-apk/main/web/',
 
